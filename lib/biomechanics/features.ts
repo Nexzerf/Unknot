@@ -1,9 +1,14 @@
-import { LM, type Landmark, type PoseFrame, type Side } from "@/lib/ai/landmarks";
+import { LM, type FaceDirection, type Landmark, type PoseFrame, type Side } from "@/lib/ai/landmarks";
 import { RAD_TO_DEG, angleBetween, jointAngle, length, midpoint, sub, type Vec3 } from "./vector";
 
 export const MIN_VISIBILITY = 0.5;
 /** At a desk the model often guesses hips it cannot see, and a guessed hip line reads as a twist. */
 const MIN_HIP_VISIBILITY = 0.65;
+/**
+ * Raised arms against a plain wall are located well but reported with low confidence (0.35 to 0.5
+ * for correct positions). Guesses below this, or outside the picture, are still refused.
+ */
+const MIN_ARM_VISIBILITY = 0.3;
 const MIN_SHOULDER_WIDTH = 0.02;
 
 export interface HeadPose {
@@ -58,6 +63,10 @@ export interface PoseFeatures {
   /** Head depth in front of the shoulders, in shoulder widths (front view). */
   cvaProxy: number;
   head: HeadPose;
+  /** Direction from the face model, more reliable than `head` when available. */
+  face: FaceDirection | null | undefined;
+  /** Nose relative to the middle of the shoulders, in units of image height. +x = user's left. */
+  nose: { x: number; y: number };
   /** 0 = shoulders square to the camera, 90 = side-on. Unsigned. */
   shoulderYaw: number;
   /** Signed yaw of the shoulder line, used for torso twist without hips. */
@@ -84,6 +93,13 @@ const hipUsable = (point: Landmark): boolean =>
   point.x < 1 &&
   point.y > 0 &&
   point.y < 0.98;
+
+const UP: Vec3 = { x: 0, y: -1, z: 0 };
+/** Shortest projected forearm, in shoulder widths, whose slope can be read from the picture. */
+const MIN_FOREARM_LENGTH = 0.35;
+
+const armVisible = (point: Landmark): boolean =>
+  point.visibility >= MIN_ARM_VISIBILITY && inFrame(point);
 
 const inFrame = (point: Landmark): boolean =>
   point.x > -0.05 && point.x < 1.05 && point.y > -0.05 && point.y < 1.05;
@@ -152,18 +168,28 @@ export function extractFeatures(frame: PoseFrame): PoseFeatures | null {
     ? sub(midpoint(space(LM.LEFT_HIP), space(LM.RIGHT_HIP)), shoulderMid)
     : { x: 0, y: 1, z: 0 };
 
+  // The picture shows the slope of a forearm to a few degrees, while estimated depth adds up to 30.
+  // Only a forearm pointing at the camera, too short to measure, needs the 3D angle.
+  const forearmAngle = (elbow: Vec3, wrist: Vec3, angle3d: number): number => {
+    const x = wrist.x - elbow.x;
+    const up = elbow.y - wrist.y;
+    return Math.hypot(x, up) < MIN_FOREARM_LENGTH * shoulderWidth
+      ? angle3d
+      : Math.abs(Math.atan2(x, up)) * RAD_TO_DEG;
+  };
+
   const arm = (shoulder: number, elbow: number, wrist: number): ArmFeatures => {
     const s = space(shoulder);
     const e = space(elbow);
     const w = space(wrist);
-    const elbowVisible = visible(landmarks[elbow]) && inFrame(landmarks[elbow]);
+    const elbowVisible = armVisible(landmarks[elbow]);
     return {
       elbowAngle: jointAngle(s, e, w),
       abduction: angleBetween(sub(e, s), torsoDown),
-      forearmFromVertical: angleBetween(sub(w, e), { x: 0, y: -1, z: 0 }),
+      forearmFromVertical: forearmAngle(image(elbow), image(wrist), angleBetween(sub(w, e), UP)),
       elbowBack: (e.z - s.z) / shoulderWidth3d,
       elbowVisible,
-      visible: elbowVisible && visible(landmarks[wrist]) && inFrame(landmarks[wrist]),
+      visible: elbowVisible && armVisible(landmarks[wrist]),
     };
   };
 
@@ -187,6 +213,11 @@ export function extractFeatures(frame: PoseFrame): PoseFeatures | null {
       pitch: Math.asin(Math.max(-1, Math.min(1, direction.y))) * RAD_TO_DEG,
       roll: Math.atan2(earLine.y, Math.hypot(earLine.x, earLine.z)) * RAD_TO_DEG,
       direction,
+    },
+    face: frame.face,
+    nose: {
+      x: image(LM.NOSE).x - (leftShoulder2d.x + rightShoulder2d.x) / 2,
+      y: image(LM.NOSE).y - (leftShoulder2d.y + rightShoulder2d.y) / 2,
     },
     shoulderYaw: Math.atan2(Math.abs(shoulderLine.z), Math.abs(shoulderLine.x)) * RAD_TO_DEG,
     shoulderYawSigned: yawOf(shoulderLine),

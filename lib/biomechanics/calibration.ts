@@ -24,6 +24,10 @@ export interface Baseline {
   headPitch: number;
   headRoll: number;
   headDirection: { x: number; y: number; z: number };
+  /** Neutral direction from the face model, null when it saw no face. */
+  face: { yaw: number; pitch: number } | null;
+  /** Neutral nose position relative to the middle of the shoulders, in shoulder widths. */
+  nose: { x: number; y: number };
   shoulderYaw: number;
   trunkLean: number | null;
   capturedAt: number;
@@ -41,10 +45,26 @@ export interface CalibrationState {
 export const CALIBRATION_MS = 3000;
 export const SIDE_VIEW_MIN_YAW = 50;
 export const FRONT_VIEW_MAX_YAW = 35;
+/**
+ * A turned head must never become the neutral posture, or the exercise can no longer be completed.
+ * (Only for exercises that steer the head: others also work while looking at a screen beside the
+ * camera, and so does Guardian.)
+ * The nose stays within 0.1 shoulder widths of the middle when facing the camera; a head turned by
+ * 30 degrees moves it by 0.2 or more, even where the estimated angle stays small.
+ */
+const NEUTRAL_MAX_NOSE_OFFSET = 0.15;
+const NEUTRAL_MAX_FACE_YAW = 18;
 const MIN_SAMPLES = 5;
 /** Movement (in shoulder-relative units) between samples that counts as not holding still. */
 const STILLNESS_LIMIT = 0.12;
 const MAX_STEP_MS = 1000;
+
+const isHeadTurned = ({ nose, shoulderWidth, face }: PoseFeatures): boolean =>
+  // A known face that is out of sight is turned or lowered too far to be neutral.
+  face === null ||
+  face?.held === true ||
+  Math.abs(nose.x) > NEUTRAL_MAX_NOSE_OFFSET * shoulderWidth ||
+  Math.abs(face?.yaw ?? 0) > NEUTRAL_MAX_FACE_YAW;
 
 /** Collects three seconds of steady neutral posture and reduces it to a personal baseline. */
 export class Calibrator {
@@ -54,6 +74,8 @@ export class Calibrator {
 
   constructor(
     private readonly view: BaselineView,
+    /** For exercises that steer the head: also refuse a head that is only slightly turned. */
+    private readonly headMustFaceCamera: boolean = false,
     private readonly durationMs: number = CALIBRATION_MS,
   ) {}
 
@@ -95,7 +117,11 @@ export class Calibrator {
       if (features.shoulderYaw < SIDE_VIEW_MIN_YAW) return "turn_side";
     } else {
       if (!features.upperBodyVisible) return "no_body";
-      if (features.shoulderYaw > FRONT_VIEW_MAX_YAW || Math.abs(features.head.yaw) > 30) {
+      if (
+        features.shoulderYaw > FRONT_VIEW_MAX_YAW ||
+        Math.abs(features.head.yaw) > 30 ||
+        (this.headMustFaceCamera && isHeadTurned(features))
+      ) {
         return "turn_front";
       }
     }
@@ -123,6 +149,8 @@ export function buildBaseline(samples: readonly PoseFeatures[], view: BaselineVi
     .map((f) => f.sideView.trunkLean)
     .filter((lean): lean is number => lean !== null);
 
+  const faces = samples.flatMap((f) => (f.face && !f.face.held ? [f.face] : []));
+
   return {
     view,
     baselineEarShoulderY: (earShoulderLeft + earShoulderRight) / 2,
@@ -140,6 +168,14 @@ export function buildBaseline(samples: readonly PoseFeatures[], view: BaselineVi
       x: pick((f) => f.head.direction.x),
       y: pick((f) => f.head.direction.y),
       z: pick((f) => f.head.direction.z),
+    },
+    face:
+      faces.length > samples.length / 2
+        ? { yaw: median(faces.map((f) => f.yaw)), pitch: median(faces.map((f) => f.pitch)) }
+        : null,
+    nose: {
+      x: pick((f) => f.nose.x / f.shoulderWidth),
+      y: pick((f) => f.nose.y / f.shoulderWidth),
     },
     shoulderYaw: pick((f) => f.shoulderYawSigned),
     trunkLean: leans.length > samples.length / 2 ? median(leans) : null,

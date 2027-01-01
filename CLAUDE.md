@@ -19,7 +19,8 @@ Next.js App Router, React, strict TypeScript, Tailwind 4. Read `AGENTS.md` befor
 
 ## Architecture
 
-- `lib/ai` loads the models and filters landmarks (One Euro). `workers/` runs them: heavy for Practice (stepping down to full, then lite, when inference is slow), lite at 1 FPS for Guardian. Both fall back to the main thread.
+- `lib/ai` loads the models and filters landmarks (One Euro). `workers/` runs them: heavy for Practice, lite at 1 FPS for Guardian. Both fall back to the main thread. Practice steps down to full or lite (`modelChoice.ts`) during the briefing only. Never swap or recalibrate by itself mid-exercise: the stretch would be stored as the neutral posture and no repetition could ever count.
+- The head needs several witnesses. Pose models read a turned and lowered head far too level, so the levator stretch also uses nose travel in the picture and the face model (`faceDirection.ts`, which remembers the direction while a deep bow hides the face).
 - `lib/biomechanics` is pure and tested: features, calibration, exercise rules and state machine, drift monitor, routine builder. Put thresholds here as named constants.
 - `lib/studio/studioSession.ts` and `lib/guardian/guardianController.ts` own the camera and loops outside React. They publish small snapshots through `Store`. Never put landmarks or frames in React state.
 - `lib/canvas` draws the overlay with requestAnimationFrame, decoupled from inference. `jointMotion.ts` decides which joints are trustworthy enough to show and compensates latency.

@@ -23,6 +23,13 @@ export interface PoseAssessment {
   problemJoints: number[];
   /** True when the warning is a shoulder hike, the signature compensation of this app. */
   shoulderHike?: boolean;
+  /** Share of the head movement still missing, 0..1. Steers the arrow of the levator stretch. */
+  remaining?: HeadRemaining;
+}
+
+export interface HeadRemaining {
+  turn: number;
+  drop: number;
 }
 
 export interface ExerciseEvaluation {
@@ -40,6 +47,8 @@ export interface ExerciseEvaluation {
   restRemainingMs: number;
   /** Side being stretched in this repetition, when the exercise has one. */
   side: Side | null;
+  /** Head movement still missing, for the exercise that steers the head. */
+  remaining: HeadRemaining | null;
   /** One-shot transitions that happened on this update. */
   events: ExerciseEvent[];
 }
@@ -99,6 +108,8 @@ const warning = (cueCode: CueCode, problemJoints: number[]): PoseAssessment => (
 export const SHRUG_LIMIT = 0.16;
 /** Wider while the head moves, because the head-pose compensation is an approximation. */
 export const SHRUG_LIMIT_HEAD_TURNED = 0.24;
+/** Raising the arms lifts the shoulder joints by itself, before anyone shrugs. */
+export const SHRUG_LIMIT_ARMS_RAISED = 0.22;
 /** Extra height of one shoulder over the other, in shoulder widths (about 6 degrees). */
 export const SLOPE_HIKE_LIMIT = 0.105;
 
@@ -147,19 +158,21 @@ function shrugWarning(sides: readonly Side[]): PoseAssessment {
 }
 
 function checkBothShoulders(features: PoseFeatures, baseline: Baseline): PoseAssessment | null {
-  const hiked = SIDES.filter((side) => isShoulderHiked(features, baseline, side));
+  const hiked = SIDES.filter((side) =>
+    isShoulderHiked(features, baseline, side, SHRUG_LIMIT_ARMS_RAISED),
+  );
   return hiked.length > 0 ? shrugWarning(hiked) : null;
 }
 
 function checkFrontView(
   features: PoseFeatures,
-  needs: "head" | "elbows" | "wrists",
+  needs: "elbows" | "wrists",
 ): PoseAssessment | null {
   if (!features.upperBodyVisible) return idle("no_body");
   if (features.shoulderYaw > FRONT_VIEW_MAX_YAW) return idle("turn_front");
   const shown = (side: Side) =>
     needs === "wrists" ? features.arms[side].visible : features.arms[side].elbowVisible;
-  if (needs !== "head" && !SIDES.every(shown)) return idle("show_arms");
+  if (!SIDES.every(shown)) return idle("show_arms");
   return null;
 }
 
@@ -167,7 +180,8 @@ function checkFrontView(
  * 1. Chin tuck: deep neck flexors
  * ------------------------------------------------------------------------------------------ */
 
-const RETRACTION_TARGET = 0.07;
+/** Pose models see only half of a real retraction; the 0.07 used before refused correct tucks. */
+export const RETRACTION_TARGET = 0.05;
 const NOD_LIMIT = 10;
 const TRUNK_LEAN_LIMIT = 8;
 
@@ -203,14 +217,41 @@ function assessChinTuck({ features, baseline, slack }: RuleInput): PoseAssessmen
 
 const HEAD_TURN_MIN = 15;
 const HEAD_DROP_MIN = 12;
-/** Combined rotation away from facing forward; the target is about 45 degrees. */
-const HEAD_COMBINED_MIN = 28;
+/**
+ * How far the nose travels sideways and down for the same head turn, in shoulder widths. With the
+ * head turned, every pose model underestimates how far it is lowered (down to a few degrees of a
+ * true 30), while the nose stays within 0.05 of its expected place. Any one measure is enough.
+ */
+const NOSE_TURN_MIN = 0.11;
+const NOSE_DROP_MIN = 0.11;
+/** The face model reads about two thirds of a true nod, so 15 degrees shows as 7 and 30 as 20. */
+const FACE_TURN_MIN = 12;
+const FACE_DROP_MIN = 10;
+/** Overstretching has to show in the angle and in the picture, because the angle alone jumps. */
 const HEAD_COMBINED_MAX = 78;
+const NOSE_TURN_MAX = 0.42;
+/**
+ * Turning the head throws off the estimated depth of the shoulders, so a body turned away from the
+ * camera is recognised by its narrower shoulders instead (0.7 is about 45 degrees).
+ */
+const BODY_TURNED_WIDTH = 0.7;
+
+/** Nose movement since calibration in shoulder widths. Positive = user's left, and down. */
+export function noseTravel(features: PoseFeatures, baseline: Baseline): { x: number; y: number } {
+  // Turning along narrows the shoulders and leaning in widens them; neither moves the head.
+  const unit = Math.max(features.shoulderWidth, baseline.shoulderWidth);
+  return {
+    x: features.nose.x / unit - baseline.nose.x,
+    y: features.nose.y / unit - baseline.nose.y,
+  };
+}
 
 /** `side` is the side being stretched: the head turns and looks down toward the other armpit. */
 function assessLevatorStretch({ features, baseline, side, slack }: RuleInput): PoseAssessment {
-  const view = checkFrontView(features, "head");
-  if (view) return view;
+  if (!features.upperBodyVisible) return idle("no_body");
+  if (features.shoulderWidth < BODY_TURNED_WIDTH * baseline.shoulderWidth) {
+    return idle("turn_front");
+  }
 
   // Anti-cheating: the stretched shoulder must stay down, or the muscle never lengthens.
   if (isShoulderHiked(features, baseline, side, SHRUG_LIMIT_HEAD_TURNED)) {
@@ -218,18 +259,39 @@ function assessLevatorStretch({ features, baseline, side, slack }: RuleInput): P
   }
 
   const toward = oppositeSide(side);
-  const yawChange = features.head.yaw - baseline.headYaw;
-  const turn = toward === "left" ? yawChange : -yawChange;
-  const drop = features.head.pitch - baseline.headPitch;
-  const combined = angleBetween(features.head.direction, baseline.headDirection);
+  const sign = toward === "left" ? 1 : -1;
+  const travel = noseTravel(features, baseline);
   const ease = 1 - 0.2 * slack;
-
-  if (combined > HEAD_COMBINED_MAX + 6 * slack) return warning("ease_stretch", [LM.NOSE]);
-  if (turn < HEAD_TURN_MIN * ease) {
-    return idle(toward === "left" ? "turn_head_left" : "turn_head_right");
+  const combined = angleBetween(features.head.direction, baseline.headDirection);
+  if (combined > HEAD_COMBINED_MAX + 6 * slack && sign * travel.x > NOSE_TURN_MAX) {
+    return warning("ease_stretch", [LM.NOSE]);
   }
-  if (drop < HEAD_DROP_MIN * ease || combined < HEAD_COMBINED_MIN * ease) {
-    return idle(toward === "left" ? "look_armpit_left" : "look_armpit_right");
+
+  const face = features.face && baseline.face ? features.face : null;
+  const faceTurn = face && baseline.face ? sign * (face.yaw - baseline.face.yaw) : 0;
+  const faceDrop = face && baseline.face ? face.pitch - baseline.face.pitch : 0;
+  const turned = Math.max(
+    faceTurn / FACE_TURN_MIN,
+    (sign * (features.head.yaw - baseline.headYaw)) / HEAD_TURN_MIN,
+    (sign * travel.x) / NOSE_TURN_MIN,
+  );
+  const lowered = Math.max(
+    faceDrop / FACE_DROP_MIN,
+    (features.head.pitch - baseline.headPitch) / HEAD_DROP_MIN,
+    travel.y / NOSE_DROP_MIN,
+  );
+  // Without the face in sight the arrow would start from a guessed nose.
+  const faceHidden = features.face === null || features.face?.held === true;
+  const remaining = faceHidden
+    ? undefined
+    : { turn: clamp(1 - turned, 0, 1), drop: clamp(1 - lowered, 0, 1) };
+  if (turned < ease) {
+    return { ...idle(toward === "left" ? "turn_head_left" : "turn_head_right"), remaining };
+  }
+  // Turned so far that the face is out of sight: ask for a little less, or nothing can be judged.
+  if (lowered < ease && face?.held) return idle("ease_stretch");
+  if (lowered < ease) {
+    return { ...idle(toward === "left" ? "look_armpit_left" : "look_armpit_right"), remaining };
   }
   return aligned();
 }
@@ -591,6 +653,7 @@ export class ExerciseMachine {
           ? Math.max(0, this.definition.restSeconds * 1000 - this.restMs)
           : 0,
       side: this.definition.sided ? this.currentSide : null,
+      remaining: assessment.remaining ?? null,
       events,
     };
   }

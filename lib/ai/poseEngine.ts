@@ -11,7 +11,11 @@ export interface PoseEngine {
   readonly model: PoseModel;
   readonly threaded: boolean;
   /** Analyses the current video frame. Resolves null when no frame is ready. */
-  detect(video: HTMLVideoElement, timestamp: number): Promise<PoseDetection | null>;
+  detect(
+    video: HTMLVideoElement,
+    timestamp: number,
+    lookAtFace?: boolean,
+  ): Promise<PoseDetection | null>;
   /** Calls back at a steady pace that survives background-tab throttling where possible. */
   schedule(intervalMs: number, onTick: () => void): void;
   dispose(): void;
@@ -21,6 +25,7 @@ export interface EngineOptions {
   model: PoseModel;
   delegate: "GPU" | "CPU";
   purpose: "studio" | "guardian";
+  withFace?: boolean;
   onProgress?: (fraction: number) => void;
 }
 
@@ -62,7 +67,7 @@ class WorkerPoseEngine implements PoseEngine {
     worker.onerror = () => this.settle(null);
   }
 
-  static create({ model, delegate, purpose, onProgress }: EngineOptions): Promise<PoseEngine> {
+  static create({ model, delegate, purpose, withFace, onProgress }: EngineOptions): Promise<PoseEngine> {
     return new Promise((resolve, reject) => {
       const worker = spawnWorker(purpose);
       const fail = (message: string) => {
@@ -77,11 +82,15 @@ class WorkerPoseEngine implements PoseEngine {
           resolve(new WorkerPoseEngine(model, worker, FRAME_WIDTH[purpose]));
         }
       };
-      worker.postMessage({ type: "init", model, delegate } satisfies WorkerRequest);
+      worker.postMessage({ type: "init", model, delegate, withFace } satisfies WorkerRequest);
     });
   }
 
-  async detect(video: HTMLVideoElement, timestamp: number): Promise<PoseDetection | null> {
+  async detect(
+    video: HTMLVideoElement,
+    timestamp: number,
+    lookAtFace = false,
+  ): Promise<PoseDetection | null> {
     if (this.disposed || this.pending || !hasFrame(video)) return null;
     let release: (detection: PoseDetection | null) => void = () => undefined;
     const result = new Promise<PoseDetection | null>((resolve) => {
@@ -99,9 +108,10 @@ class WorkerPoseEngine implements PoseEngine {
         bitmap.close();
         return null;
       }
-      this.worker.postMessage({ type: "frame", bitmap, timestamp } satisfies WorkerRequest, [
-        bitmap,
-      ]);
+      this.worker.postMessage(
+        { type: "frame", bitmap, timestamp, lookAtFace } satisfies WorkerRequest,
+        [bitmap],
+      );
     } catch {
       this.settle(null);
     }
@@ -137,8 +147,8 @@ async function createMainThreadEngine(options: EngineOptions): Promise<PoseEngin
   return {
     model: options.model,
     threaded: false,
-    async detect(video, timestamp) {
-      return disposed || !hasFrame(video) ? null : runtime.detect(video, timestamp);
+    async detect(video, timestamp, lookAtFace) {
+      return disposed || !hasFrame(video) ? null : runtime.detect(video, timestamp, lookAtFace);
     },
     schedule(intervalMs, onTick) {
       clearInterval(timer);

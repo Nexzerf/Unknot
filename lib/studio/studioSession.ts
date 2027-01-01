@@ -1,5 +1,7 @@
 import type { PoseFrame } from "@/lib/ai/landmarks";
+import { FaceTracker } from "@/lib/ai/faceDirection";
 import { PoseSmoother } from "@/lib/ai/oneEuroFilter";
+import { fasterModel, rememberModel, rememberedModel } from "@/lib/ai/modelChoice";
 import type { PoseModel } from "@/lib/ai/modelSources";
 import { createPoseEngine, type PoseEngine } from "@/lib/ai/poseEngine";
 import type { PoseDetection } from "@/lib/ai/poseRuntime";
@@ -18,6 +20,7 @@ import {
   type ExercisePrescription,
   type ExerciseStats,
 } from "@/lib/biomechanics/exercises";
+import { extractFeatures } from "@/lib/biomechanics/features";
 import { median } from "@/lib/biomechanics/vector";
 import { OverlayRenderer, type OverlayState } from "@/lib/canvas/renderOverlay";
 import { repCue } from "@/lib/content/cues";
@@ -40,7 +43,7 @@ export interface StudioSummary {
 export interface StudioSnapshot {
   phase: StudioPhase;
   error: StudioErrorCode | null;
-  /** Camera and model are both running. */
+  /** Camera and model are both running, and the model is fast enough for this device. */
   ready: boolean;
   cameraReady: boolean;
   /** Model download, 0..1. */
@@ -59,16 +62,17 @@ export interface StudioSnapshot {
 const BRIEFING_MS = 7000;
 const LOW_LIGHT_LEVEL = 42;
 const LOW_LIGHT_SAMPLES = 3;
-/** Above its median inference time a model lags the body, so the next faster one takes over. */
-const SLOWER_THAN: Partial<Record<PoseModel, { ms: number; next: PoseModel }>> = {
-  heavy: { ms: 90, next: "full" },
-  full: { ms: 130, next: "lite" },
-};
-const SPEED_SAMPLES = 12;
-/** Mid-exercise a swap costs a new calibration, so only a model this slow is worth replacing. */
-const UNUSABLE_MS = 300;
-/** Remembered while the app is open, so a slow device does not start over with heavy each time. */
-let startingModel: PoseModel = "heavy";
+/** The first results include compiling the model and say nothing about its speed. */
+const WARM_UP_SAMPLES = 2;
+const SPEED_SAMPLES = 6;
+/** Enough samples to give up early on a model that is too slow in every one of them. */
+const CLEARLY_SLOW_SAMPLES = 2;
+const CLEARLY_SLOW_FACTOR = 1.5;
+/** Starts anyway when a device delivers results too slowly to be measured. */
+const SETTLE_LIMIT_MS = 20_000;
+/** Believable shoulder width while exercising, relative to the calibrated width. */
+const SHOULDERS_MIN = 0.65;
+const SHOULDERS_MAX = 1.6;
 const COUNTDOWN_SECONDS = 3;
 
 const INITIAL: StudioSnapshot = {
@@ -96,6 +100,7 @@ export class StudioSession {
 
   private readonly audio = new AudioCoach();
   private readonly smoother = new PoseSmoother();
+  private readonly faceTracker = new FaceTracker();
   private readonly baselines = new Map<View, Baseline>();
   private readonly overlay: OverlayState = {
     frame: null,
@@ -123,6 +128,7 @@ export class StudioSession {
   private darkSamples = 0;
   private speeds: number[] = [];
   private swapping = false;
+  private settlingMs = 0;
   private disposed = false;
 
   constructor(private readonly routine: readonly ExercisePrescription[]) {
@@ -169,16 +175,12 @@ export class StudioSession {
     }
 
     try {
-      const engine = await createPoseEngine({
-        model: startingModel,
-        delegate: "GPU",
-        purpose: "studio",
-        onProgress: (fraction) =>
-          this.store.patch({ loadProgress: Math.round(fraction * 100) / 100 }),
-      });
+      const engine = await this.createEngine(rememberedModel(), (fraction) =>
+        this.store.patch({ loadProgress: Math.round(fraction * 100) / 100 }),
+      );
       if (this.disposed) return engine.dispose();
       this.engine = engine;
-      this.store.patch({ ready: true, loadProgress: 1 });
+      this.store.patch({ loadProgress: 1 });
     } catch (error) {
       console.error("[unknot] Pose model failed to load", error);
       this.fail("model");
@@ -191,7 +193,8 @@ export class StudioSession {
 
   /** Ends the briefing early. */
   beginStep(): void {
-    if (this.store.get().phase === "briefing" && this.engine) this.enterStep();
+    const { phase, ready } = this.store.get();
+    if (phase === "briefing" && ready) this.enterStep();
   }
 
   togglePause(): void {
@@ -262,6 +265,11 @@ export class StudioSession {
     return EXERCISES[this.step.exerciseId].view;
   }
 
+  /** One routine keeps one face baseline, so it is measured in every front-view step. */
+  private get needsFace(): boolean {
+    return this.routine.some((step) => step.exerciseId === "levator-stretch");
+  }
+
   private releaseHardware(): void {
     cancelAnimationFrame(this.animation);
     closeCamera(this.stream);
@@ -289,7 +297,7 @@ export class StudioSession {
     const { video, engine } = this;
     if (!video || !engine || this.swapping || video.currentTime === this.lastVideoTime) return;
     const videoTime = video.currentTime;
-    void engine.detect(video, performance.now()).then((detection) => {
+    void engine.detect(video, performance.now(), this.needsFace && this.currentView === "front").then((detection) => {
       if (!detection || this.disposed || engine !== this.engine) return;
       this.lastVideoTime = videoTime;
       this.handle(detection);
@@ -298,23 +306,38 @@ export class StudioSession {
 
   private advanceBriefing(dt: number): void {
     const { phase, paused, ready } = this.store.get();
+    if (!ready && this.engine && !this.swapping) {
+      this.settlingMs += dt;
+      if (this.settlingMs > SETTLE_LIMIT_MS) this.store.patch({ ready: true });
+    }
     if (phase !== "briefing" || paused) return;
     // Hold the last second until the model is ready, so nobody waits at zero.
     this.briefingLeft = Math.max(ready ? 0 : 1000, this.briefingLeft - dt);
     this.store.patch({ briefingSeconds: Math.ceil(this.briefingLeft / 1000) });
-    if (this.briefingLeft === 0 && this.engine) this.enterStep();
+    if (this.briefingLeft === 0 && ready) this.enterStep();
   }
 
   private handle(detection: PoseDetection): void {
     const now = performance.now();
     this.watchLight(detection.brightness);
     this.watchSpeed(detection.inferenceMs);
-    const frame = detection.frame ? this.smoother.apply(detection.frame) : null;
-    this.overlay.frame = frame;
+    const frame = this.faceTracker.apply(
+      detection.frame ? this.smoother.apply(detection.frame) : null,
+    );
+    this.overlay.frame = frame && this.isPlausible(frame) ? frame : null;
     const { phase, paused } = this.store.get();
     if (paused) return;
     if (phase === "calibrating") this.calibrate(frame, now);
     else if (phase === "active") this.coach(frame, now);
+  }
+
+  /** Shoulders that suddenly shrink or grow are a tracking slip: show nothing rather than that. */
+  private isPlausible(frame: PoseFrame): boolean {
+    const baseline = this.currentView === "front" ? this.baselines.get("front") : undefined;
+    const width = baseline && extractFeatures(frame)?.shoulderWidth;
+    if (!baseline || !width) return true;
+    const ratio = width / baseline.shoulderWidth;
+    return ratio > SHOULDERS_MIN && ratio < SHOULDERS_MAX;
   }
 
   private enterStep(): void {
@@ -326,7 +349,7 @@ export class StudioSession {
 
   private startCalibration(): void {
     const view = this.currentView;
-    this.calibrator = new Calibrator(view);
+    this.calibrator = new Calibrator(view, view === "front" && this.needsFace);
     this.overlay.guide = null;
     this.overlay.status = "idle";
     this.overlay.problemJoints = [];
@@ -378,7 +401,12 @@ export class StudioSession {
     this.overlay.guide =
       evaluation.phase === "REST" || evaluation.phase === "COMPLETED"
         ? null
-        : { exerciseId: this.step.exerciseId, side: evaluation.side, baseline };
+        : {
+            exerciseId: this.step.exerciseId,
+            side: evaluation.side,
+            remaining: evaluation.remaining,
+            baseline,
+          };
 
     this.publish(evaluation);
     this.announce(evaluation);
@@ -463,32 +491,52 @@ export class StudioSession {
     this.store.patch({ lowLight: this.darkSamples >= LOW_LIGHT_SAMPLES });
   }
 
-  /** Steps down to a faster model on devices where the current one cannot keep up. */
+  /**
+   * Settles on a model the device can keep up with while the user still reads the briefing. Once
+   * an exercise runs the model never changes: a swap needs a new neutral posture, and by then the
+   * user is in the stretch, which would be remembered as sitting upright.
+   */
   private watchSpeed(inferenceMs: number): void {
-    const limit = this.engine && SLOWER_THAN[this.engine.model];
-    if (this.swapping || !limit) return;
+    const { engine } = this;
+    if (!engine || this.swapping || this.store.get().ready) return;
     this.speeds.push(inferenceMs);
-    if (this.speeds.length < SPEED_SAMPLES) return;
-    const typical = median(this.speeds);
+    const measured = this.speeds.slice(WARM_UP_SAMPLES);
+    if (measured.length < CLEARLY_SLOW_SAMPLES) return;
+    const clearlySlow = fasterModel(engine.model, Math.min(...measured) / CLEARLY_SLOW_FACTOR);
+    if (!clearlySlow && measured.length < SPEED_SAMPLES) return;
+    const next = clearlySlow ?? fasterModel(engine.model, median(measured));
     this.speeds = [];
-    const inExercise = this.store.get().phase === "active";
-    if (typical <= (inExercise ? UNUSABLE_MS : limit.ms)) return;
+    if (!next) {
+      rememberModel(engine.model);
+      this.store.patch({ ready: true });
+      return;
+    }
     this.swapping = true;
-    createPoseEngine({ model: limit.next, delegate: "GPU", purpose: "studio" })
+    this.createEngine(next)
       .then((faster) => {
         if (this.disposed || !this.engine) return faster.dispose();
         this.engine.dispose();
         this.engine = faster;
-        startingModel = faster.model;
         this.smoother.reset();
-        // Each model sees the body slightly differently: never judge one by another's baseline.
-        this.baselines.clear();
-        const { phase } = this.store.get();
-        if (phase === "calibrating" || phase === "active") this.startCalibration();
+        this.faceTracker.reset();
       })
-      .catch(() => undefined) // Slow coaching is still better than none.
+      // Slow coaching is still better than none.
+      .catch(() => this.store.patch({ ready: true }))
       .finally(() => {
         this.swapping = false;
       });
+  }
+
+  private createEngine(
+    model: PoseModel,
+    onProgress?: (fraction: number) => void,
+  ): Promise<PoseEngine> {
+    return createPoseEngine({
+      model,
+      delegate: "GPU",
+      purpose: "studio",
+      withFace: this.needsFace,
+      onProgress,
+    });
   }
 }

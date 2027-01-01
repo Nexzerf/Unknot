@@ -1,6 +1,6 @@
 import { LM, TRACKED_JOINTS, type PoseFrame, type Side } from "@/lib/ai/landmarks";
 import type { Baseline } from "@/lib/biomechanics/calibration";
-import type { EvaluationStatus, ExerciseId } from "@/lib/biomechanics/exercises";
+import type { EvaluationStatus, ExerciseId, HeadRemaining } from "@/lib/biomechanics/exercises";
 import { buildGhost, type Point } from "./ghostGuide";
 import { JointMotion, SHOW_VISIBILITY, ease } from "./jointMotion";
 
@@ -26,7 +26,12 @@ export interface OverlayState {
   status: EvaluationStatus;
   problemJoints: readonly number[];
   /** Ghost guide, hidden while null (calibration, rest). */
-  guide: { exerciseId: ExerciseId; side: Side | null; baseline: Baseline } | null;
+  guide: {
+    exerciseId: ExerciseId;
+    side: Side | null;
+    remaining: HeadRemaining | null;
+    baseline: Baseline;
+  } | null;
   sideView: boolean;
 }
 
@@ -40,6 +45,7 @@ const mix = (from: Rgb, to: Rgb, t: number): string =>
 export class OverlayRenderer {
   private readonly joints = new Map<number, JointMotion>();
   private aligned = 0;
+  private faceHidden = false;
   private guideAlpha = 0;
   private lastGuide: OverlayState["guide"] = null;
   private lastTime: number | null = null;
@@ -88,6 +94,7 @@ export class OverlayRenderer {
 
   private advance(state: OverlayState, dt: number, time: number): void {
     const { frame } = state;
+    if (frame) this.faceHidden = frame.face === null || frame.face?.held === true;
     for (const index of TRACKED_JOINTS) {
       let view = this.joints.get(index);
       if (!view) {
@@ -112,13 +119,16 @@ export class OverlayRenderer {
     toPixel: (point: Point) => Point,
     scale: number,
   ): void {
-    const required = [LM.LEFT_SHOULDER, LM.RIGHT_SHOULDER, LM.NOSE, LM.LEFT_EAR, LM.RIGHT_EAR];
+    const required: number[] = [LM.LEFT_SHOULDER, LM.RIGHT_SHOULDER];
+    if (guide.exerciseId === "chin-tuck") required.push(LM.NOSE, LM.LEFT_EAR, LM.RIGHT_EAR);
+    if (guide.exerciseId === "levator-stretch") required.push(LM.NOSE);
     if (required.some((index) => !this.joints.has(index))) return;
     const ghost = buildGhost(
       guide.exerciseId,
       guide.side,
       (index) => this.joints.get(index) ?? { x: 0, y: 0 },
       guide.baseline,
+      guide.remaining,
     );
     const unit = guide.exerciseId === "chin-tuck" ? guide.baseline.neckLength * 1.6 : guide.baseline.shoulderWidth;
     const thickness = unit * ghost.thickness * scale;
@@ -138,24 +148,17 @@ export class OverlayRenderer {
     context.lineWidth = thickness;
     context.stroke(body);
 
-    if (ghost.head) {
-      const centre = toPixel(ghost.head.centre);
+    if (ghost.target) {
+      const centre = toPixel(ghost.target);
       context.beginPath();
-      context.ellipse(
-        centre.x,
-        centre.y,
-        ghost.head.rx * scale,
-        ghost.head.ry * scale,
-        ghost.head.rotation,
-        0,
-        Math.PI * 2,
-      );
-      context.fillStyle = `rgba(${tint}, 0.1)`;
+      context.arc(centre.x, centre.y, scale * 0.026, 0, Math.PI * 2);
+      context.fillStyle = `rgba(${tint}, 0.16)`;
       context.fill();
-      context.strokeStyle = `rgba(${tint}, 0.6)`;
-      context.lineWidth = Math.max(1.5, scale * 0.0026);
+      context.strokeStyle = `rgba(${tint}, 0.85)`;
+      context.lineWidth = Math.max(2, scale * 0.0034);
       context.stroke();
     }
+    if (ghost.arrow) this.drawArrow(context, ghost.arrow.map(toPixel), scale);
     if (ghost.plumb) {
       const [from, to] = ghost.plumb.map(toPixel);
       context.beginPath();
@@ -167,14 +170,28 @@ export class OverlayRenderer {
       context.stroke();
       context.setLineDash([]);
     }
-    if (ghost.gaze) {
-      const gaze = toPixel(ghost.gaze);
-      context.beginPath();
-      context.arc(gaze.x, gaze.y, scale * 0.011, 0, Math.PI * 2);
-      context.fillStyle = `rgba(${tint}, 0.75)`;
-      context.fill();
-    }
     context.restore();
+  }
+
+  /** White over a soft dark edge, so it reads on skin, hair and bright walls alike. */
+  private drawArrow(context: CanvasRenderingContext2D, [from, to]: Point[], scale: number): void {
+    const angle = Math.atan2(to.y - from.y, to.x - from.x);
+    const head = scale * 0.032;
+    const arrow = new Path2D();
+    arrow.moveTo(from.x, from.y);
+    arrow.lineTo(to.x, to.y);
+    for (const side of [-1, 1]) {
+      arrow.moveTo(to.x, to.y);
+      const back = angle + Math.PI + side * 0.62;
+      arrow.lineTo(to.x + Math.cos(back) * head, to.y + Math.sin(back) * head);
+    }
+    const width = Math.max(4, scale * 0.0095);
+    context.strokeStyle = "rgba(0, 0, 0, 0.28)";
+    context.lineWidth = width * 1.8;
+    context.stroke(arrow);
+    context.strokeStyle = "rgba(255, 255, 255, 0.96)";
+    context.lineWidth = width;
+    context.stroke(arrow);
   }
 
   private drawSkeleton(
@@ -217,13 +234,14 @@ export class OverlayRenderer {
       if (a && b) line(a, b);
       drawn.add(from).add(to);
     }
-    if (!state.sideView) [LM.NOSE, LM.LEFT_EAR, LM.RIGHT_EAR].forEach((index) => drawn.add(index));
+    // Seen from the front the ears are mostly guesses, and so is the nose while the face is hidden.
+    if (!state.sideView && !this.faceHidden) drawn.add(LM.NOSE);
 
     for (const index of drawn) {
       const view = joint(index);
       if (!view || view.alpha < 0.02) continue;
       const centre = toPixel(view);
-      const isFace = index === LM.NOSE || index === LM.LEFT_EAR || index === LM.RIGHT_EAR;
+      const isFace = index === LM.NOSE;
       const radius = stroke * (isFace && !state.sideView ? 1.25 : 1.9);
       context.beginPath();
       context.arc(centre.x, centre.y, radius + stroke * view.warn * 0.5, 0, Math.PI * 2);
