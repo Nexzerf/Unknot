@@ -17,6 +17,32 @@ interface DynamicPillProps {
   lowLight: boolean;
 }
 
+/** Finished repetitions only: a dot fills at the moment the voice says it is complete. */
+function RepCounter({ done, target }: { done: number; target: number }) {
+  return (
+    <div className="mt-1 flex items-center gap-2.5">
+      {/* Longer sets would push the pill past a phone's edge; the number alone is enough there. */}
+      <span className={`flex gap-1.5 ${target > 8 ? "max-sm:hidden" : ""}`} aria-hidden="true">
+        {Array.from({ length: target }, (_, index) => (
+          <motion.span
+            key={index}
+            initial={false}
+            animate={{
+              backgroundColor: index < done ? "#34c759" : "rgba(255, 255, 255, 0.3)",
+              scale: index < done ? [1, 1.5, 1] : 1,
+            }}
+            transition={{ duration: 0.4 }}
+            className="size-2 rounded-full"
+          />
+        ))}
+      </span>
+      <span className="tabular text-[0.875rem] leading-snug whitespace-nowrap text-white/92">
+        ครบแล้ว {done}/{target} ครั้ง
+      </span>
+    </div>
+  );
+}
+
 export function DynamicPill({ exerciseId, evaluation, warnings, paused, lowLight }: DynamicPillProps) {
   const [scope, animate] = useAnimate<HTMLDivElement>();
 
@@ -62,10 +88,9 @@ export function DynamicPill({ exerciseId, evaluation, warnings, paused, lowLight
           </Ring>
         </motion.div>
         <motion.div layout="position" transition={SPRING} className="min-w-0">
-          <p className="tabular text-[0.875rem] leading-snug text-white/78">
+          <p className="text-[0.875rem] leading-snug text-white/78">
             {EXERCISE_COPY[exerciseId].name}
             {evaluation?.side && ` ${SIDE_LABEL[evaluation.side]}`}
-            {evaluation && `  ${Math.min(evaluation.reps + (resting ? 0 : 1), evaluation.targetReps)}/${evaluation.targetReps}`}
           </p>
           <AnimatePresence mode="popLayout" initial={false}>
             <motion.p
@@ -79,6 +104,7 @@ export function DynamicPill({ exerciseId, evaluation, warnings, paused, lowLight
               {cue}
             </motion.p>
           </AnimatePresence>
+          {evaluation && <RepCounter done={evaluation.reps} target={evaluation.targetReps} />}
         </motion.div>
       </motion.div>
       <p className="sr-only" role="status">

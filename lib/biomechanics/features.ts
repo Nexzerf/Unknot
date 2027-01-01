@@ -2,6 +2,8 @@ import { LM, type Landmark, type PoseFrame, type Side } from "@/lib/ai/landmarks
 import { RAD_TO_DEG, angleBetween, jointAngle, length, midpoint, sub, type Vec3 } from "./vector";
 
 export const MIN_VISIBILITY = 0.5;
+/** At a desk the model often guesses hips it cannot see, and a guessed hip line reads as a twist. */
+const MIN_HIP_VISIBILITY = 0.65;
 const MIN_SHOULDER_WIDTH = 0.02;
 
 export interface HeadPose {
@@ -23,6 +25,8 @@ export interface ArmFeatures {
   forearmFromVertical: number;
   /** Elbow depth relative to its shoulder, in shoulder widths. Positive = drawn back. */
   elbowBack: number;
+  elbowVisible: boolean;
+  /** Elbow and wrist are both in view. */
   visible: boolean;
 }
 
@@ -73,6 +77,13 @@ function toPlanar(point: Landmark, aspect: number): Vec3 {
 
 const visible = (point: Landmark | undefined): boolean =>
   point !== undefined && point.visibility >= MIN_VISIBILITY;
+
+const hipUsable = (point: Landmark): boolean =>
+  point.visibility >= MIN_HIP_VISIBILITY &&
+  point.x > 0 &&
+  point.x < 1 &&
+  point.y > 0 &&
+  point.y < 0.98;
 
 const inFrame = (point: Landmark): boolean =>
   point.x > -0.05 && point.x < 1.05 && point.y > -0.05 && point.y < 1.05;
@@ -134,11 +145,7 @@ export function extractFeatures(frame: PoseFrame): PoseFeatures | null {
     z: faceVector.z / faceLength,
   };
 
-  const hipsVisible =
-    visible(landmarks[LM.LEFT_HIP]) &&
-    visible(landmarks[LM.RIGHT_HIP]) &&
-    inFrame(landmarks[LM.LEFT_HIP]) &&
-    inFrame(landmarks[LM.RIGHT_HIP]);
+  const hipsVisible = hipUsable(landmarks[LM.LEFT_HIP]) && hipUsable(landmarks[LM.RIGHT_HIP]);
 
   const hipLine = sub(space(LM.LEFT_HIP), space(LM.RIGHT_HIP));
   const torsoDown: Vec3 = hipsVisible
@@ -149,16 +156,14 @@ export function extractFeatures(frame: PoseFrame): PoseFeatures | null {
     const s = space(shoulder);
     const e = space(elbow);
     const w = space(wrist);
+    const elbowVisible = visible(landmarks[elbow]) && inFrame(landmarks[elbow]);
     return {
       elbowAngle: jointAngle(s, e, w),
       abduction: angleBetween(sub(e, s), torsoDown),
       forearmFromVertical: angleBetween(sub(w, e), { x: 0, y: -1, z: 0 }),
       elbowBack: (e.z - s.z) / shoulderWidth3d,
-      visible:
-        visible(landmarks[elbow]) &&
-        visible(landmarks[wrist]) &&
-        inFrame(landmarks[elbow]) &&
-        inFrame(landmarks[wrist]),
+      elbowVisible,
+      visible: elbowVisible && visible(landmarks[wrist]) && inFrame(landmarks[wrist]),
     };
   };
 
@@ -209,20 +214,19 @@ export function extractFeatures(frame: PoseFrame): PoseFeatures | null {
 
 function extractSideView(frame: PoseFrame, image: (index: number) => Vec3): SideViewFeatures {
   const { landmarks } = frame;
-  // The shoulder nearer the camera has the smaller z; it is the one not hidden by the torso.
-  const side: Side =
-    landmarks[LM.LEFT_SHOULDER].z <= landmarks[LM.RIGHT_SHOULDER].z ? "left" : "right";
+  const nose = image(LM.NOSE);
+  // Facing image right always shows the camera the right side. Estimated depth is much noisier
+  // than the nose position and made the measured side flip back and forth.
+  const facing: 1 | -1 = nose.x >= midpoint(image(LM.LEFT_EAR), image(LM.RIGHT_EAR)).x ? 1 : -1;
+  const side: Side = facing === 1 ? "right" : "left";
   const earJoint = side === "left" ? LM.LEFT_EAR : LM.RIGHT_EAR;
   const shoulderJoint = side === "left" ? LM.LEFT_SHOULDER : LM.RIGHT_SHOULDER;
   const hipJoint = side === "left" ? LM.LEFT_HIP : LM.RIGHT_HIP;
 
-  const nose = image(LM.NOSE);
   const ear = image(earJoint);
   const shoulder = image(shoulderJoint);
   const hip = image(hipJoint);
-  const facing: 1 | -1 = nose.x >= ear.x ? 1 : -1;
   const earShoulder = Math.max(Math.hypot(ear.x - shoulder.x, ear.y - shoulder.y), 1e-6);
-  const hipUsable = visible(landmarks[hipJoint]) && inFrame(landmarks[hipJoint]);
 
   return {
     side,
@@ -230,7 +234,7 @@ function extractSideView(frame: PoseFrame, image: (index: number) => Vec3): Side
     forwardRatio: (facing * (ear.x - shoulder.x)) / earShoulder,
     neckLength: earShoulder,
     nosePitch: Math.atan2(nose.y - ear.y, Math.abs(nose.x - ear.x)) * RAD_TO_DEG,
-    trunkLean: hipUsable
+    trunkLean: hipUsable(landmarks[hipJoint])
       ? Math.atan2(facing * (shoulder.x - hip.x), hip.y - shoulder.y) * RAD_TO_DEG
       : null,
     earJoint,

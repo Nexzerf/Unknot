@@ -8,8 +8,10 @@ import {
   type ExerciseId,
 } from "@/lib/biomechanics/exercises";
 import { extractFeatures } from "@/lib/biomechanics/features";
-import { CUES } from "@/lib/content/cues";
-import { baselineFrom, syntheticFrame, type SyntheticPose } from "./fixtures";
+import { LM } from "@/lib/ai/landmarks";
+import { PoseSmoother } from "@/lib/ai/oneEuroFilter";
+import { CUES, repCue } from "@/lib/content/cues";
+import { baselineFrom, seededRandom, syntheticFrame, type SyntheticPose } from "./fixtures";
 
 const STEP = 50;
 
@@ -76,6 +78,34 @@ describe("exercise rules", () => {
     );
   });
 
+  it("chest opener: wrists may leave the picture, elbows may not", () => {
+    const hide = (...joints: number[]) => {
+      const frame = syntheticFrame({ arms: "open" });
+      for (const joint of joints) frame.landmarks[joint].visibility = 0.1;
+      return EXERCISES["chest-opener"].assess({
+        features: extractFeatures(frame)!,
+        baseline: baselineFrom(),
+        side: "left",
+        slack: 0,
+      });
+    };
+    expect(hide(LM.LEFT_WRIST, LM.RIGHT_WRIST).status).toBe("aligned");
+    expect(hide(LM.LEFT_ELBOW).cueCode).toBe("show_arms");
+  });
+
+  it("chest opener: ignores a hip line the model is only guessing", () => {
+    const frame = syntheticFrame({ arms: "open" });
+    for (const joint of [LM.LEFT_HIP, LM.RIGHT_HIP]) frame.landmarks[joint].visibility = 0.55;
+    frame.world![LM.LEFT_HIP].z += 0.15;
+    const result = EXERCISES["chest-opener"].assess({
+      features: extractFeatures(frame)!,
+      baseline: baselineFrom(),
+      side: "left",
+      slack: 0,
+    });
+    expect(result.status).toBe("aligned");
+  });
+
   it("keeps every spoken cue short", () => {
     const segmenter = new Intl.Segmenter("th", { granularity: "word" });
     for (const text of Object.values(CUES)) {
@@ -136,6 +166,64 @@ describe("ExerciseMachine", () => {
     run(good, 1000);
     run(shrugging, 1500);
     expect(events.filter((event) => event === "warning")).toHaveLength(1);
+  });
+
+  it("keeps counting through a brief flicker of the measurement", () => {
+    const { run, events } = runner();
+    const before = run(good, 2500);
+    for (let i = 0; i < 4; i += 1) {
+      expect(run(shrugging, 300)).toMatchObject({ status: "aligned", cueCode: "hold" });
+      run(good, 100);
+    }
+    const after = run(good, 50);
+    expect(after.progress - before.progress).toBeCloseTo(1650 / 5000, 1);
+    expect(events).toEqual(["aligned"]);
+  });
+
+  it("says so when the user lets go early, and resumes without announcing a new round", () => {
+    const { run, events } = runner();
+    const before = run(good, 2500);
+    expect(run({}, 2000)).toMatchObject({ phase: "SETUP", reps: 0, progress: before.progress });
+    run(good, 1000);
+    expect(events).toEqual(["aligned", "released", "resumed"]);
+    run(good, 3000);
+    expect(events).toEqual(["aligned", "released", "resumed", "rep"]);
+  });
+
+  it("holds run in real time on a device that needs 600 ms per pose", () => {
+    const machine = new ExerciseMachine(
+      { exerciseId: "chest-opener", reps: 3, side: "both" },
+      baselineFrom(),
+    );
+    let last!: ExerciseEvaluation;
+    for (let t = 0; t <= 17_400; t += 600) last = machine.update(syntheticFrame({ arms: "open" }), t);
+    expect(last.reps).toBe(1);
+  });
+
+  it("counts every round of a chest opener with noisy landmarks", () => {
+    // About four times the depth noise measured from the real models.
+    const random = seededRandom(7);
+    const noise = () => (random() + random() + random() - 1.5) * 2;
+    const smoother = new PoseSmoother();
+    const machine = new ExerciseMachine(
+      { exerciseId: "chest-opener", reps: 3, side: "both" },
+      baselineFrom(),
+    );
+    const events: string[] = [];
+    let t = 0;
+    for (let round = 0; round < 3; round += 1) {
+      for (const [arms, ms] of [["open", 18_000], ["down", 6000]] as const) {
+        for (let elapsed = 0; elapsed < ms; elapsed += 100) {
+          const frame = syntheticFrame({ arms, timestamp: (t += 100) });
+          frame.world!.forEach((point, index) => {
+            point.z += noise() * (index >= LM.LEFT_HIP ? 0.09 : 0.045);
+          });
+          events.push(...machine.update(smoother.apply(frame), t).events);
+        }
+      }
+    }
+    expect(events.filter((event) => event === "rep")).toHaveLength(3);
+    expect(events.filter((event) => event === "aligned")).toHaveLength(3);
   });
 
   it("never completes a hold from one long gap between frames", () => {
@@ -199,5 +287,12 @@ describe("Calibrator", () => {
     expect(new Calibrator("side").update(syntheticFrame(), 0).issue).toBe("turn_side");
     expect(new Calibrator("front").update(syntheticFrame({ bodyYaw: 90 }), 0).issue).toBe("turn_front");
     expect(new Calibrator("front").update(null, 0).issue).toBe("no_body");
+  });
+});
+
+describe("repetition cues", () => {
+  it("has a spoken count for every repetition a routine can contain", () => {
+    for (let reps = 1; reps < 15; reps += 1) expect(repCue(reps)).toBe(`rep_${reps}`);
+    expect(repCue(99)).toBe("rest");
   });
 });

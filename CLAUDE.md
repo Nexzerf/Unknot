@@ -19,14 +19,16 @@ Next.js App Router, React, strict TypeScript, Tailwind 4. Read `AGENTS.md` befor
 
 ## Architecture
 
-- `lib/ai` loads the models and filters landmarks (One Euro). `workers/` runs them: heavy for Practice, lite at 1 FPS for Guardian. Both fall back to the main thread.
+- `lib/ai` loads the models and filters landmarks (One Euro). `workers/` runs them: heavy for Practice (stepping down to full, then lite, when inference is slow), lite at 1 FPS for Guardian. Both fall back to the main thread.
 - `lib/biomechanics` is pure and tested: features, calibration, exercise rules and state machine, drift monitor, routine builder. Put thresholds here as named constants.
 - `lib/studio/studioSession.ts` and `lib/guardian/guardianController.ts` own the camera and loops outside React. They publish small snapshots through `Store`. Never put landmarks or frames in React state.
-- `lib/canvas` draws the overlay with requestAnimationFrame, decoupled from inference.
+- `lib/canvas` draws the overlay with requestAnimationFrame, decoupled from inference. `jointMotion.ts` decides which joints are trustworthy enough to show and compensates latency.
 - `lib/db` is Dexie and the source of truth. `lib/supabase/sync.ts` upserts by `client_id` and pulls remote history.
 - `components/shell/AppShell.tsx` wraps all four routes, so Guardian keeps running between tabs.
 
 Coordinates: landmarks stay unmirrored and anatomical (left is the user's left). Only CSS mirrors the video and canvas.
+
+Voice and counter must agree: a repetition is announced only on the machine's `rep` event, and the counter shows finished repetitions only. Losses of alignment under `FLICKER_MS` are measurement noise and never reach the user.
 
 Exercise rule changes need a case in `tests/` built with `syntheticFrame` from `tests/fixtures.ts`.
 
@@ -35,6 +37,7 @@ Exercise rule changes need a case in `tests/` built with `syntheticFrame` from `
 - Tokens live in `app/globals.css`. Use `LiquidGlassCard` and `LiquidGlassPill`; `tone="video"` over the camera. Glass is blur and saturation only, no displacement filters.
 - In CSS, write `-webkit-backdrop-filter` before `backdrop-filter`, or the minifier drops the standard one.
 - Colour means state: green good, amber adjust, red stop. Everything else is ink on canvas.
+- The mannequin in `public/figures` is a set of pre-rendered pictures (CC0 source, see its README). `BodyFigure` tints alpha masks for the zones; do not add a 3D runtime.
 - Icons: `lucide-react` at `strokeWidth={1.5}`. Motion: `SPRING` from `lib/utils/motion.ts`. Numbers: `tabular`.
 - Not allowed: neon, glowing borders, sci-fi grids, `#00FF00` skeletons, stacked shadow cards, decorative badges, emoji.
 - Copy is calm, spoken Thai. Live cues are at most 5 to 7 words and live in `lib/content/cues.ts`; each cue code is also its clip name in `public/audio/th`.

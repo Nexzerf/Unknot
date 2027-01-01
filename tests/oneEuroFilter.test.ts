@@ -68,6 +68,21 @@ describe("PoseSmoother", () => {
     expect(shift3d).toBeLessThan(0.03);
   });
 
+  it("ignores a joint that jumps away for a moment, and follows one that stays", () => {
+    const smoother = new PoseSmoother();
+    const at = (timestamp: number, x?: number) => {
+      const frame = syntheticFrame({ timestamp });
+      if (x !== undefined) frame.landmarks[LM.LEFT_WRIST].x = x;
+      return smoother.apply(frame).landmarks[LM.LEFT_WRIST].x;
+    };
+    const home = at(0);
+    at(50);
+    expect(at(100, 0.05)).toBeCloseTo(home, 5);
+    expect(at(150)).toBeCloseTo(home, 5);
+    for (let t = 200; t <= 350; t += 50) at(t, 0.05);
+    expect(at(400, 0.05)).toBeCloseTo(0.05, 5);
+  });
+
   it("starts over after the user leaves and returns", () => {
     const smoother = new PoseSmoother();
     smoother.apply(syntheticFrame({ timestamp: 0 }));

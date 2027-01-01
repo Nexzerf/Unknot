@@ -53,44 +53,102 @@ export class OneEuroFilter {
   }
 }
 
-class LandmarkSetFilter {
-  private readonly filters = new Map<number, [OneEuroFilter, OneEuroFilter, OneEuroFilter]>();
+/** Fastest believable joint movement, in frame heights (2D) or metres (3D) per second. */
+const MAX_SPEED = 2.5;
+/** Jumps below this size are left to the filter, whatever their speed. */
+const MIN_JUMP = 0.07;
+/** A jump that persists this long is real: the model found the joint again. */
+const JUMP_CONFIRM_MS = 180;
+/** Time constant for visibility, so a joint at the threshold does not blink. */
+const VISIBILITY_MS = 220;
 
-  constructor(options: Partial<OneEuroOptions>) {
-    for (const joint of TRACKED_JOINTS) {
-      this.filters.set(joint, [
-        new OneEuroFilter(options),
-        new OneEuroFilter(options),
-        new OneEuroFilter(options),
-      ]);
-    }
+class JointFilter {
+  private readonly x: OneEuroFilter;
+  private readonly y: OneEuroFilter;
+  private readonly z: OneEuroFilter;
+  private output: Landmark | null = null;
+  private acceptedAt = 0;
+  private lastTime = 0;
+
+  constructor(plane: Partial<OneEuroOptions>, depth: Partial<OneEuroOptions>) {
+    this.x = new OneEuroFilter(plane);
+    this.y = new OneEuroFilter(plane);
+    this.z = new OneEuroFilter(depth);
   }
 
-  apply(points: Landmark[], timestamp: number): Landmark[] {
-    return points.map((point, index) => {
-      const filters = this.filters.get(index);
-      if (!filters) return point;
-      return {
-        x: filters[0].filter(point.x, timestamp),
-        y: filters[1].filter(point.y, timestamp),
-        z: filters[2].filter(point.z, timestamp),
-        visibility: point.visibility,
-      };
+  filter(point: Landmark, timestamp: number): Landmark {
+    const previous = this.output;
+    if (!previous) {
+      this.acceptedAt = this.lastTime = timestamp;
+      this.output = { ...point };
+      this.restart(point, timestamp);
+      return this.output;
+    }
+    const dt = Math.max(timestamp - this.lastTime, 0);
+    this.lastTime = timestamp;
+    const blend = 1 - Math.exp(-dt / VISIBILITY_MS);
+    const visibility = previous.visibility + (point.visibility - previous.visibility) * blend;
+
+    const sinceAccepted = timestamp - this.acceptedAt;
+    const jump = Math.hypot(point.x - previous.x, point.y - previous.y);
+    if (jump > Math.max(MIN_JUMP, (MAX_SPEED * dt) / 1000)) {
+      // Nobody moves that fast: hold still, and follow only if the new place is confirmed.
+      if (sinceAccepted < JUMP_CONFIRM_MS) return (this.output = { ...previous, visibility });
+      this.restart(point, timestamp);
+    }
+    this.acceptedAt = timestamp;
+    return (this.output = {
+      x: this.x.filter(point.x, timestamp),
+      y: this.y.filter(point.y, timestamp),
+      z: this.z.filter(point.z, timestamp),
+      visibility,
     });
   }
 
   reset(): void {
-    for (const filters of this.filters.values()) filters.forEach((filter) => filter.reset());
+    this.output = null;
+  }
+
+  private restart(point: Landmark, timestamp: number): void {
+    for (const axis of ["x", "y", "z"] as const) {
+      this[axis].reset();
+      this[axis].filter(point[axis], timestamp);
+    }
+  }
+}
+
+class LandmarkSetFilter {
+  private readonly filters: ReadonlyMap<number, JointFilter>;
+
+  constructor(plane: Partial<OneEuroOptions>, depth: Partial<OneEuroOptions>) {
+    this.filters = new Map(TRACKED_JOINTS.map((joint) => [joint, new JointFilter(plane, depth)]));
+  }
+
+  apply(points: Landmark[], timestamp: number): Landmark[] {
+    return points.map((point, index) => this.filters.get(index)?.filter(point, timestamp) ?? point);
+  }
+
+  reset(): void {
+    this.filters.forEach((filter) => filter.reset());
   }
 }
 
 /** Gap after which a pose is treated as a new appearance and smoothing starts over. */
 const RESET_GAP_MS = 1500;
 
-/** Smooths the tracked upper-body joints of both the 2D and the 3D landmark sets. */
+/**
+ * Smooths the tracked upper-body joints of both the 2D and the 3D landmark sets. Depth is guessed
+ * from a single camera and far noisier than the image plane, so it is filtered harder.
+ */
 export class PoseSmoother {
-  private readonly image = new LandmarkSetFilter({ minCutoff: 1.4, beta: 6 });
-  private readonly world = new LandmarkSetFilter({ minCutoff: 1.2, beta: 3 });
+  private readonly image = new LandmarkSetFilter(
+    { minCutoff: 0.7, beta: 7 },
+    { minCutoff: 0.5, beta: 1 },
+  );
+  private readonly world = new LandmarkSetFilter(
+    { minCutoff: 0.7, beta: 3 },
+    { minCutoff: 0.5, beta: 1.5 },
+  );
   private lastTimestamp = Number.NEGATIVE_INFINITY;
 
   apply(frame: PoseFrame): PoseFrame {

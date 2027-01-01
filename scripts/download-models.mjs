@@ -33,5 +33,5 @@ async function download(model) {
   console.log(`${file} saved (${(bytes.byteLength / 1_048_576).toFixed(1)} MB)`);
 }
 
-await Promise.all(["heavy", "lite"].map(download));
+await Promise.all(["heavy", "full", "lite"].map(download));
 console.log("Rebuild the app so it picks up the self-hosted models.");
