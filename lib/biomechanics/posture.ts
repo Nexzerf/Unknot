@@ -84,6 +84,7 @@ export class DriftMonitor {
   private goodStreakMs = 0;
   private poorMs = 0;
   private lastTimestamp: number | null = null;
+  private started = false;
 
   constructor(private alertDelayMs: number) {}
 
@@ -91,13 +92,18 @@ export class DriftMonitor {
     this.alertDelayMs = ms;
   }
 
+  /** Call when monitoring stops for a while, so the break is not counted as watched time. */
+  pause(): void {
+    this.lastTimestamp = null;
+  }
+
   update(sampleState: PostureState, timestamp: number): DriftUpdate {
     const dt =
       this.lastTimestamp === null ? 0 : clamp(timestamp - this.lastTimestamp, 0, MAX_STEP_MS);
-    const first = this.lastTimestamp === null;
     this.lastTimestamp = timestamp;
 
-    if (first) this.state = sampleState;
+    if (!this.started) this.state = sampleState;
+    this.started = true;
     if (sampleState === this.candidate) this.candidateMs += dt;
     else {
       this.candidate = sampleState;

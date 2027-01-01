@@ -122,16 +122,14 @@ type BrightnessContext = OffscreenCanvasRenderingContext2D | CanvasRenderingCont
 function createBrightnessContext(): BrightnessContext | null {
   const options = { willReadFrequently: true } as const;
   if (typeof OffscreenCanvas !== "undefined") {
-    return new OffscreenCanvas(BRIGHTNESS_SIZE.width, BRIGHTNESS_SIZE.height).getContext(
-      "2d",
-      options,
-    );
+    const canvas = new OffscreenCanvas(BRIGHTNESS_SIZE.width, BRIGHTNESS_SIZE.height);
+    return canvas.getContext("2d", options) as OffscreenCanvasRenderingContext2D | null;
   }
   if (typeof document === "undefined") return null;
   const canvas = document.createElement("canvas");
   canvas.width = BRIGHTNESS_SIZE.width;
   canvas.height = BRIGHTNESS_SIZE.height;
-  return canvas.getContext("2d", options);
+  return canvas.getContext("2d", options) as CanvasRenderingContext2D | null;
 }
 
 /** MediaPipe pose landmarker, usable on the main thread and inside a worker. */

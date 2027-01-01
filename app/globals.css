@@ -1,0 +1,152 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  color-scheme: light;
+  --canvas: #f5f5f7;
+  --surface: #ffffff;
+  --ink: #1d1d1f;
+  --ink-2: #6a6a6f;
+  --ink-3: #8e8e93;
+  --hairline: rgb(0 0 0 / 0.1);
+  --fill: rgb(0 0 0 / 0.05);
+  --good: #34c759;
+  --warn: #ff9f0a;
+  --alert: #ff3b30;
+
+  --glass-from: rgb(255 255 255 / 0.82);
+  --glass-to: rgb(255 255 255 / 0.5);
+  --glass-border: rgb(255 255 255 / 0.7);
+  --glass-specular: inset 0 1px 1px rgb(255 255 255 / 0.55);
+  --glass-drop: 0 0 0 0.5px rgb(0 0 0 / 0.07), 0 10px 30px -14px rgb(0 0 0 / 0.16);
+
+  --body-from: #ffffff;
+  --body-to: #e6e6eb;
+  --body-line: rgb(0 0 0 / 0.13);
+  --figure: #dcdce1;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #0d0d0f;
+  --surface: #1a1a1d;
+  --ink: #f5f5f7;
+  --ink-2: #a1a1a6;
+  --ink-3: #7c7c82;
+  --hairline: rgb(255 255 255 / 0.13);
+  --fill: rgb(255 255 255 / 0.08);
+
+  --glass-from: rgb(62 62 67 / 0.66);
+  --glass-to: rgb(36 36 40 / 0.5);
+  --glass-border: rgb(255 255 255 / 0.11);
+  --glass-specular: inset 0 1px 1px rgb(255 255 255 / 0.2);
+  --glass-drop: 0 0 0 0.5px rgb(0 0 0 / 0.5), 0 10px 30px -14px rgb(0 0 0 / 0.7);
+
+  --body-from: #3a3a3f;
+  --body-to: #212124;
+  --body-line: rgb(255 255 255 / 0.17);
+  --figure: #38383d;
+}
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-hairline: var(--hairline);
+  --color-fill: var(--fill);
+  --color-good: var(--good);
+  --color-warn: var(--warn);
+  --color-alert: var(--alert);
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", var(--font-thai), "IBM Plex Sans Thai",
+    system-ui, sans-serif;
+}
+
+@layer base {
+  html {
+    background: var(--canvas);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    min-height: 100dvh;
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  button:not(:disabled),
+  summary,
+  label[for] {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 3px;
+  }
+
+  dialog {
+    color: inherit;
+  }
+
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0.28);
+  }
+}
+
+/* GPU-safe Liquid Glass: blur and saturation only, no displacement filters. */
+@utility glass {
+  background: linear-gradient(135deg, var(--glass-from), var(--glass-to));
+  /* The prefixed line must come first: the CSS minifier drops the standard one otherwise. */
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-specular), var(--glass-drop);
+}
+
+/* Sheets sit on a dimmed page, so they need more body to stay bright and readable. */
+@utility glass-dense {
+  --glass-from: color-mix(in srgb, var(--surface) 96%, transparent);
+  --glass-to: color-mix(in srgb, var(--surface) 84%, transparent);
+}
+
+/* Glass that sits on live video. Tinted dark in both themes so white text always reads. */
+@utility glass-video {
+  color: #fff;
+  background: linear-gradient(135deg, rgb(72 72 76 / 0.56), rgb(28 28 31 / 0.5));
+  /* The prefixed line must come first: the CSS minifier drops the standard one otherwise. */
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgb(255 255 255 / 0.16);
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / 0.32);
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  [data-theme="dark"] {
+    --glass-from: var(--surface);
+    --glass-to: var(--surface);
+  }
+}

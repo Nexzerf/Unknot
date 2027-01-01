@@ -103,4 +103,12 @@ describe("posture guardian", () => {
     monitor.update("drifting", 30_000);
     expect(monitor.update("good", 31_000).goodStreakMs).toBeGreaterThan(29_000);
   });
+
+  it("does not count a break as watched time", () => {
+    const monitor = new DriftMonitor(60_000);
+    for (let t = 0; t <= 10_000; t += 1000) monitor.update("good", t);
+    monitor.pause();
+    expect(monitor.update("good", 200_000).goodStreakMs).toBe(10_000);
+    expect(monitor.update("good", 201_000).goodStreakMs).toBe(11_000);
+  });
 });

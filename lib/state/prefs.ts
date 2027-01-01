@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { PREFS_KEY as KEY } from "./themeScript";
 
 export type ThemeChoice = "system" | "light" | "dark";
 export type ScreeningStatus = "clear" | "flagged";
@@ -11,7 +12,6 @@ export interface Prefs {
   screening: { status: ScreeningStatus; at: number } | null;
 }
 
-const KEY = "unknot-prefs";
 const DEFAULTS: Prefs = { theme: "system", muted: false, alertDelayMinutes: 3, screening: null };
 /** Symptoms change, so a clear screening result is only trusted for a week. */
 const SCREENING_VALID_MS = 7 * 86_400_000;
@@ -99,6 +99,3 @@ export function screeningState(prefs: Prefs, now: number = Date.now()): Screenin
   if (prefs.screening.status === "flagged") return "flagged";
   return now - prefs.screening.at < SCREENING_VALID_MS ? "clear" : "needed";
 }
-
-/** Runs before first paint so the page never flashes in the wrong theme. */
-export const THEME_SCRIPT = `try{var t=(JSON.parse(localStorage.getItem("${KEY}"))||{}).theme;if(t!=="light"&&t!=="dark")t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){}`;
