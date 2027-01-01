@@ -8,7 +8,7 @@ const { version: mediapipeVersion } = JSON.parse(
   readFileSync(join(process.cwd(), "node_modules/@mediapipe/tasks-vision/package.json"), "utf8"),
 ) as { version: string };
 
-const localModels = ["heavy", "lite"].filter((model) =>
+const localModels = ["heavy", "full", "lite"].filter((model) =>
   existsSync(join(process.cwd(), `public/models/pose_landmarker_${model}.task`)),
 );
 

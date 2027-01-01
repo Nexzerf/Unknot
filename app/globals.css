@@ -21,10 +21,8 @@
   --glass-specular: inset 0 1px 1px rgb(255 255 255 / 0.55);
   --glass-drop: 0 0 0 0.5px rgb(0 0 0 / 0.07), 0 10px 30px -14px rgb(0 0 0 / 0.16);
 
-  --body-from: #ffffff;
-  --body-to: #e6e6eb;
-  --body-line: rgb(0 0 0 / 0.13);
-  --figure: #dcdce1;
+  --figure-light: 1;
+  --figure-blend: multiply;
 }
 
 [data-theme="dark"] {
@@ -43,10 +41,8 @@
   --glass-specular: inset 0 1px 1px rgb(255 255 255 / 0.2);
   --glass-drop: 0 0 0 0.5px rgb(0 0 0 / 0.5), 0 10px 30px -14px rgb(0 0 0 / 0.7);
 
-  --body-from: #3a3a3f;
-  --body-to: #212124;
-  --body-line: rgb(255 255 255 / 0.17);
-  --figure: #38383d;
+  --figure-light: 0.6;
+  --figure-blend: hard-light;
 }
 
 @theme inline {
@@ -63,6 +59,20 @@
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Display", var(--font-thai), "IBM Plex Sans Thai",
     system-ui, sans-serif;
+}
+
+@layer components {
+  /* One set of pictures serves both themes: the mannequin is simply lit less in the dark. */
+  .figure-image {
+    filter: brightness(var(--figure-light));
+  }
+
+  .figure-glow {
+    background: color-mix(in srgb, var(--warn), white 12%);
+    mix-blend-mode: var(--figure-blend);
+    -webkit-mask-size: 100% 100%;
+    mask-size: 100% 100%;
+  }
 }
 
 @layer base {

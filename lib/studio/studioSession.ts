@@ -1,5 +1,6 @@
 import type { PoseFrame } from "@/lib/ai/landmarks";
 import { PoseSmoother } from "@/lib/ai/oneEuroFilter";
+import type { PoseModel } from "@/lib/ai/modelSources";
 import { createPoseEngine, type PoseEngine } from "@/lib/ai/poseEngine";
 import type { PoseDetection } from "@/lib/ai/poseRuntime";
 import { AudioCoach } from "@/lib/audio/audioCoach";
@@ -19,6 +20,7 @@ import {
 } from "@/lib/biomechanics/exercises";
 import { median } from "@/lib/biomechanics/vector";
 import { OverlayRenderer, type OverlayState } from "@/lib/canvas/renderOverlay";
+import { repCue } from "@/lib/content/cues";
 import { saveBaseline, saveSession } from "@/lib/db/repository";
 import { CameraError, closeCamera, openCamera, playStream, type CameraErrorCode } from "@/lib/utils/camera";
 import { Store } from "@/lib/utils/store";
@@ -57,9 +59,17 @@ export interface StudioSnapshot {
 const BRIEFING_MS = 7000;
 const LOW_LIGHT_LEVEL = 42;
 const LOW_LIGHT_SAMPLES = 3;
-/** Above this median inference time the heavy model cannot coach responsively. */
-const SLOW_INFERENCE_MS = 170;
+/** Above its median inference time a model lags the body, so the next faster one takes over. */
+const SLOWER_THAN: Partial<Record<PoseModel, { ms: number; next: PoseModel }>> = {
+  heavy: { ms: 90, next: "full" },
+  full: { ms: 130, next: "lite" },
+};
 const SPEED_SAMPLES = 12;
+/** Mid-exercise a swap costs a new calibration, so only a model this slow is worth replacing. */
+const UNUSABLE_MS = 300;
+/** Remembered while the app is open, so a slow device does not start over with heavy each time. */
+let startingModel: PoseModel = "heavy";
+const COUNTDOWN_SECONDS = 3;
 
 const INITIAL: StudioSnapshot = {
   phase: "briefing",
@@ -104,6 +114,7 @@ export class StudioSession {
   private finished: ExerciseStats[] = [];
   private startedAt = 0;
   private activeMs = 0;
+  private lastSecondsLeft = 0;
   private lastActiveTick = 0;
   private briefingLeft = BRIEFING_MS;
   private lastLoopTime = 0;
@@ -159,7 +170,7 @@ export class StudioSession {
 
     try {
       const engine = await createPoseEngine({
-        model: "heavy",
+        model: startingModel,
         delegate: "GPU",
         purpose: "studio",
         onProgress: (fraction) =>
@@ -396,14 +407,27 @@ export class StudioSession {
   }
 
   private announce(evaluation: ExerciseEvaluation): void {
-    const { events, status, cueCode, phase } = evaluation;
-    if (events.includes("rep")) this.audio.playRep();
-    else if (events.includes("aligned")) {
+    const { events, status, cueCode, phase, holdRemainingMs } = evaluation;
+    if (events.includes("rep")) {
+      const done = events.includes("completed");
+      this.audio.playRep();
+      this.audio.say(done ? "completed" : repCue(evaluation.reps), { milestone: true });
+    } else if (events.includes("aligned")) {
       this.audio.playAligned();
-      this.audio.say("hold");
+      this.audio.say("hold", { milestone: true });
+    } else if (events.includes("resumed")) {
+      this.audio.say("hold_on", { urgent: true });
+    } else if (events.includes("released")) {
+      this.audio.say("released", { milestone: true });
     } else if (events.includes("warning")) {
       this.audio.playWarning();
     }
+
+    const secondsLeft = Math.ceil(holdRemainingMs / 1000);
+    if (phase === "HOLDING" && status === "aligned" && secondsLeft < this.lastSecondsLeft) {
+      if (secondsLeft <= COUNTDOWN_SECONDS) this.audio.playTick();
+    }
+    this.lastSecondsLeft = secondsLeft;
     if (status === "warning") this.audio.say(cueCode, { urgent: events.includes("warning") });
     else if (phase === "SETUP" && status === "idle") this.audio.say(cueCode);
   }
@@ -439,21 +463,28 @@ export class StudioSession {
     this.store.patch({ lowLight: this.darkSamples >= LOW_LIGHT_SAMPLES });
   }
 
-  /** Falls back to the lite model on devices where the heavy one is too slow to coach with. */
+  /** Steps down to a faster model on devices where the current one cannot keep up. */
   private watchSpeed(inferenceMs: number): void {
-    if (this.swapping || this.engine?.model !== "heavy") return;
+    const limit = this.engine && SLOWER_THAN[this.engine.model];
+    if (this.swapping || !limit) return;
     this.speeds.push(inferenceMs);
     if (this.speeds.length < SPEED_SAMPLES) return;
     const typical = median(this.speeds);
     this.speeds = [];
-    if (typical <= SLOW_INFERENCE_MS) return;
+    const inExercise = this.store.get().phase === "active";
+    if (typical <= (inExercise ? UNUSABLE_MS : limit.ms)) return;
     this.swapping = true;
-    createPoseEngine({ model: "lite", delegate: "GPU", purpose: "studio" })
-      .then((lite) => {
-        if (this.disposed || !this.engine) return lite.dispose();
+    createPoseEngine({ model: limit.next, delegate: "GPU", purpose: "studio" })
+      .then((faster) => {
+        if (this.disposed || !this.engine) return faster.dispose();
         this.engine.dispose();
-        this.engine = lite;
+        this.engine = faster;
+        startingModel = faster.model;
         this.smoother.reset();
+        // Each model sees the body slightly differently: never judge one by another's baseline.
+        this.baselines.clear();
+        const { phase } = this.store.get();
+        if (phase === "calibrating" || phase === "active") this.startCalibration();
       })
       .catch(() => undefined) // Slow coaching is still better than none.
       .finally(() => {

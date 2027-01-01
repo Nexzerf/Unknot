@@ -1,8 +1,8 @@
 import { LM, TRACKED_JOINTS, type PoseFrame, type Side } from "@/lib/ai/landmarks";
 import type { Baseline } from "@/lib/biomechanics/calibration";
 import type { EvaluationStatus, ExerciseId } from "@/lib/biomechanics/exercises";
-import { MIN_VISIBILITY } from "@/lib/biomechanics/features";
 import { buildGhost, type Point } from "./ghostGuide";
+import { JointMotion, SHOW_VISIBILITY, ease } from "./jointMotion";
 
 type Rgb = readonly [number, number, number];
 const PEARL: Rgb = [255, 255, 255];
@@ -30,26 +30,15 @@ export interface OverlayState {
   sideView: boolean;
 }
 
-interface JointView {
-  x: number;
-  y: number;
-  alpha: number;
-  warn: number;
-}
-
 const mix = (from: Rgb, to: Rgb, t: number): string =>
   `${Math.round(from[0] + (to[0] - from[0]) * t)}, ${Math.round(from[1] + (to[1] - from[1]) * t)}, ${Math.round(from[2] + (to[2] - from[2]) * t)}`;
 
-/** Frame-rate independent easing toward a target. */
-const ease = (current: number, target: number, dt: number, timeConstant: number): number =>
-  current + (target - current) * (1 - Math.exp(-dt / timeConstant));
-
 /**
  * Draws the skeleton and ghost guide at display rate. Inference delivers poses at 10-30 FPS; this
- * class glides the drawn joints between them, so motion and colour stay smooth at 60 FPS.
+ * class glides the drawn joints between them (see JointMotion), so the overlay stays at 60 FPS.
  */
 export class OverlayRenderer {
-  private readonly joints = new Map<number, JointView>();
+  private readonly joints = new Map<number, JointMotion>();
   private aligned = 0;
   private guideAlpha = 0;
   private lastGuide: OverlayState["guide"] = null;
@@ -75,7 +64,7 @@ export class OverlayRenderer {
     const { width, height } = this.canvas;
     context.clearRect(0, 0, width, height);
 
-    this.advance(state, dt);
+    this.advance(state, dt, time);
     if (this.joints.size === 0) return;
 
     const aspect = state.frame?.aspect ?? this.aspect;
@@ -97,30 +86,18 @@ export class OverlayRenderer {
     this.drawSkeleton(context, state, toPixel, Math.max(2.5, height * 0.0052));
   }
 
-  private advance(state: OverlayState, dt: number): void {
+  private advance(state: OverlayState, dt: number, time: number): void {
     const { frame } = state;
     for (const index of TRACKED_JOINTS) {
-      const point = frame?.landmarks[index];
-      const seen = point !== undefined && point.visibility >= MIN_VISIBILITY;
-      const warnTarget = state.problemJoints.includes(index) ? 1 : 0;
       let view = this.joints.get(index);
       if (!view) {
-        if (!point || !seen || !frame) continue;
-        view = { x: point.x * frame.aspect, y: point.y, alpha: 0, warn: 0 };
+        const visibility = frame?.landmarks[index]?.visibility ?? 0;
+        if (visibility < SHOW_VISIBILITY) continue;
+        view = new JointMotion();
         this.joints.set(index, view);
       }
-      if (point && seen && frame) {
-        const target = { x: point.x * frame.aspect, y: point.y };
-        if (view.alpha < 0.05) {
-          view.x = target.x;
-          view.y = target.y;
-        } else {
-          view.x = ease(view.x, target.x, dt, 45);
-          view.y = ease(view.y, target.y, dt, 45);
-        }
-      }
-      view.alpha = ease(view.alpha, seen ? 1 : 0, dt, 140);
-      view.warn = ease(view.warn, warnTarget, dt, 160);
+      view.advance(frame, index, dt, time);
+      view.warn = ease(view.warn, state.problemJoints.includes(index) ? 1 : 0, dt, 160);
     }
     this.aligned = ease(this.aligned, state.status === "aligned" ? 1 : 0, dt, 180);
     if (state.guide) this.lastGuide = state.guide;
@@ -207,7 +184,7 @@ export class OverlayRenderer {
     stroke: number,
   ): void {
     const colour = mix(PEARL, GREEN, this.aligned);
-    const line = (from: JointView, to: JointView) => {
+    const line = (from: JointMotion, to: JointMotion) => {
       const alpha = Math.min(from.alpha, to.alpha);
       if (alpha < 0.02) return;
       const a = toPixel(from);

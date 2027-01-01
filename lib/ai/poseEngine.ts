@@ -93,7 +93,7 @@ class WorkerPoseEngine implements PoseEngine {
       const bitmap = await createImageBitmap(video, {
         resizeWidth: Math.round(video.videoWidth * scale),
         resizeHeight: Math.round(video.videoHeight * scale),
-        resizeQuality: "low",
+        resizeQuality: "medium",
       });
       if (this.disposed) {
         bitmap.close();

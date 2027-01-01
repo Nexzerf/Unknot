@@ -44,7 +44,16 @@ export interface ExerciseEvaluation {
   events: ExerciseEvent[];
 }
 
-export type ExerciseEvent = "aligned" | "warning" | "rep" | "completed";
+export type ExerciseEvent =
+  /** The hold of a new repetition started. */
+  | "aligned"
+  /** Back in position with part of this hold already earned. */
+  | "resumed"
+  /** Left the position before the hold was complete. */
+  | "released"
+  | "warning"
+  | "rep"
+  | "completed";
 
 interface RuleInput {
   features: PoseFeatures;
@@ -142,12 +151,15 @@ function checkBothShoulders(features: PoseFeatures, baseline: Baseline): PoseAss
   return hiked.length > 0 ? shrugWarning(hiked) : null;
 }
 
-function checkFrontView(features: PoseFeatures, needsArms: boolean): PoseAssessment | null {
+function checkFrontView(
+  features: PoseFeatures,
+  needs: "head" | "elbows" | "wrists",
+): PoseAssessment | null {
   if (!features.upperBodyVisible) return idle("no_body");
   if (features.shoulderYaw > FRONT_VIEW_MAX_YAW) return idle("turn_front");
-  if (needsArms && !(features.arms.left.visible && features.arms.right.visible)) {
-    return idle("show_arms");
-  }
+  const shown = (side: Side) =>
+    needs === "wrists" ? features.arms[side].visible : features.arms[side].elbowVisible;
+  if (needs !== "head" && !SIDES.every(shown)) return idle("show_arms");
   return null;
 }
 
@@ -197,7 +209,7 @@ const HEAD_COMBINED_MAX = 78;
 
 /** `side` is the side being stretched: the head turns and looks down toward the other armpit. */
 function assessLevatorStretch({ features, baseline, side, slack }: RuleInput): PoseAssessment {
-  const view = checkFrontView(features, false);
+  const view = checkFrontView(features, "head");
   if (view) return view;
 
   // Anti-cheating: the stretched shoulder must stay down, or the muscle never lengthens.
@@ -235,7 +247,7 @@ const W_FOREARM_TOLERANCE = 42;
 const W_ELBOW_FORWARD_LIMIT = -0.45;
 
 function assessWRetraction({ features, baseline, slack }: RuleInput): PoseAssessment {
-  const view = checkFrontView(features, true);
+  const view = checkFrontView(features, "wrists");
   if (view) return view;
   const { arms } = features;
   const widen = 1 + 0.2 * slack;
@@ -282,10 +294,13 @@ const CHEST_ABDUCTION_MAX = 118;
 const CHEST_ELBOW_MIN = 115;
 const CHEST_ELBOW_BACK_MIN = -0.25;
 const TWIST_LIMIT = 18;
+/** Depth of the shoulder line alone is less certain than its angle over visible hips. */
+const TWIST_LIMIT_WITHOUT_HIPS = 22;
 const TILT_LIMIT = 9;
 
 function assessChestOpener({ features, baseline, slack }: RuleInput): PoseAssessment {
-  const view = checkFrontView(features, true);
+  // Open arms rarely fit a laptop camera, so the elbows decide and wrists count when visible.
+  const view = checkFrontView(features, "elbows");
   if (view) return view;
   const { arms, torso } = features;
   const widen = 1 + 0.2 * slack;
@@ -296,7 +311,8 @@ function assessChestOpener({ features, baseline, slack }: RuleInput): PoseAssess
   const tilt = torso
     ? torso.tilt
     : Math.atan(features.shoulderSlope - baseline.baselineShoulderSlope) * (180 / Math.PI);
-  if (Math.abs(twist) > TWIST_LIMIT * widen) return warning("no_twist", shoulders);
+  const twistLimit = torso ? TWIST_LIMIT : TWIST_LIMIT_WITHOUT_HIPS;
+  if (Math.abs(twist) > twistLimit * widen) return warning("no_twist", shoulders);
   if (Math.abs(tilt) > TILT_LIMIT * widen) return warning("level_shoulders", shoulders);
 
   const hiked = checkBothShoulders(features, baseline);
@@ -308,7 +324,7 @@ function assessChestOpener({ features, baseline, slack }: RuleInput): PoseAssess
       arms[side].abduction < CHEST_ABDUCTION_MAX * widen,
   );
   if (!raised) return idle("chest_raise");
-  if (SIDES.some((side) => arms[side].elbowAngle < CHEST_ELBOW_MIN / widen)) {
+  if (SIDES.some((side) => arms[side].visible && arms[side].elbowAngle < CHEST_ELBOW_MIN / widen)) {
     return idle("chest_open");
   }
   if (SIDES.some((side) => arms[side].elbowBack < CHEST_ELBOW_BACK_MIN * widen)) {
@@ -383,16 +399,24 @@ export interface ExerciseStats {
 
 /** Alignment must persist this long before the hold begins, so passing through does not count. */
 const LOCK_MS = 350;
+/**
+ * A shorter loss of alignment is measurement noise, not movement: nothing is said, and the time
+ * is credited once the pose is back. A real mistake outlasts it and earns nothing.
+ */
+export const FLICKER_MS = 450;
 /** Without alignment for this long the user is considered to have left the position. */
-const RELEASE_MS = 4000;
-/** Caps a single step so a suspended tab can never complete a hold by itself. */
-const MAX_STEP_MS = 400;
+const RELEASE_MS = 1500;
+/**
+ * Caps a single step so a suspended tab can never complete a hold by itself. Slow devices need up
+ * to 800 ms per pose, and a lower cap would make their hold timer run slower than real time.
+ */
+const MAX_STEP_MS = 800;
 
 /**
  * SETUP -> ALIGNED -> HOLDING -> REST -> (SETUP ...) -> COMPLETED
  *
- * The hold timer only accumulates while the pose is aligned. It pauses on the first bad frame
- * and keeps what was earned, so users correct their form instead of starting again.
+ * The hold timer only accumulates while the pose is aligned. It pauses when form breaks and keeps
+ * what was earned, so users correct their form instead of starting again.
  */
 export class ExerciseMachine {
   readonly definition: ExerciseDefinition;
@@ -451,7 +475,7 @@ export class ExerciseMachine {
     }
 
     const features = frame ? extractFeatures(frame) : null;
-    const assessment = features
+    const judged = features
       ? this.definition.assess({
           features,
           baseline: this.baseline,
@@ -460,36 +484,54 @@ export class ExerciseMachine {
         })
       : idle("no_body");
 
-    const events: ExerciseEvent[] = [];
-    this.track(assessment, features, dt);
-    if (assessment.status === "warning" && this.lastStatus !== "warning") events.push("warning");
-    this.lastStatus = assessment.status;
-
-    if (assessment.status === "aligned") {
+    const inPosition = this.phase === "ALIGNED" || this.phase === "HOLDING";
+    if (judged.status === "aligned") {
+      // Back within the flicker window: the interruption was noise, so that time counts.
+      const credited = this.unalignedMs <= FLICKER_MS ? dt + this.unalignedMs : dt;
       this.unalignedMs = 0;
-      if (this.phase === "SETUP") {
-        this.phase = "ALIGNED";
-        this.lockMs = 0;
-      } else if (this.phase === "ALIGNED") {
-        this.lockMs += dt;
-        if (this.lockMs >= LOCK_MS) {
-          this.phase = "HOLDING";
-          events.push("aligned");
-        }
-      } else {
-        this.heldMs += dt;
-        if (this.heldMs >= this.holdMs) return this.completeRep(events);
-      }
-    } else if (this.phase === "ALIGNED") {
-      this.phase = "SETUP";
-    } else if (this.phase === "HOLDING") {
-      this.unalignedMs += dt;
-      if (this.unalignedMs >= RELEASE_MS) {
-        this.phase = "SETUP";
-        this.unalignedMs = 0;
-      }
+      return this.advance(judged, features, credited);
     }
 
+    this.unalignedMs += dt;
+    if (inPosition && this.unalignedMs <= FLICKER_MS) return this.report(aligned(), []);
+
+    const events: ExerciseEvent[] = [];
+    // Once it outlasts the flicker window, the time held back so far counts as well.
+    const heldBack = inPosition && this.unalignedMs - dt <= FLICKER_MS;
+    this.track(judged, features, heldBack ? this.unalignedMs : dt);
+    if (judged.status === "warning" && this.lastStatus !== "warning") events.push("warning");
+    this.lastStatus = judged.status;
+    if (this.phase === "ALIGNED") this.phase = "SETUP";
+    // Correcting form keeps the phase; leaving the position starts a new approach.
+    if (this.phase === "HOLDING" && judged.status === "idle" && this.unalignedMs >= RELEASE_MS) {
+      this.phase = "SETUP";
+      events.push("released");
+    }
+    return this.report(judged, events);
+  }
+
+  /** One aligned step: lock in first, then earn hold time. */
+  private advance(
+    assessment: PoseAssessment,
+    features: PoseFeatures | null,
+    dt: number,
+  ): ExerciseEvaluation {
+    const events: ExerciseEvent[] = [];
+    this.track(assessment, features, dt);
+    this.lastStatus = "aligned";
+    if (this.phase === "SETUP") {
+      this.phase = "ALIGNED";
+      this.lockMs = 0;
+    } else if (this.phase === "ALIGNED") {
+      this.lockMs += dt;
+      if (this.lockMs >= LOCK_MS) {
+        this.phase = "HOLDING";
+        events.push(this.heldMs > 0 ? "resumed" : "aligned");
+      }
+    } else {
+      this.heldMs += dt;
+      if (this.heldMs >= this.holdMs) return this.completeRep(events);
+    }
     return this.report(assessment, events);
   }
 
@@ -520,6 +562,7 @@ export class ExerciseMachine {
   private completeRep(events: ExerciseEvent[]): ExerciseEvaluation {
     this.reps += 1;
     this.heldMs = 0;
+    this.unalignedMs = 0;
     this.lastStatus = "idle";
     events.push("rep");
     if (this.reps >= this.prescription.reps) {

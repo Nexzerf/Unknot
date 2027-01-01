@@ -11,6 +11,14 @@ describe("voice cooldown", () => {
     expect(gate.allow("lower_shoulders", 3500)).toBe(true);
   });
 
+  it("keeps routine cues away from a milestone", () => {
+    const gate = new CueGate();
+    gate.allow("hold", 0);
+    gate.record("rep_1", 1000);
+    expect(gate.allow("chest_raise", 4000)).toBe(false);
+    expect(gate.allow("chest_raise", 4500)).toBe(true);
+  });
+
   it("waits longer before repeating the same cue", () => {
     const gate = new CueGate();
     gate.allow("turn_side", 0);

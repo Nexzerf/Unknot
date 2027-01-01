@@ -1,4 +1,5 @@
-export type PoseModel = "heavy" | "lite";
+/** Most accurate to fastest. Practice starts with heavy and steps down on slower devices. */
+export type PoseModel = "heavy" | "full" | "lite";
 
 const MEDIAPIPE_VERSION = process.env.NEXT_PUBLIC_MEDIAPIPE_VERSION ?? "1.5.0";
 const LOCAL_MODELS = (process.env.NEXT_PUBLIC_LOCAL_MODELS ?? "").split(",");

@@ -79,7 +79,7 @@ export function PracticeView() {
           const step = single(id);
           return (
             <li key={id} className="flex gap-5 border-b border-hairline py-6 sm:gap-7">
-              <ExerciseFigure id={id} className="-ml-1 size-28 shrink-0 self-center sm:size-36" />
+              <ExerciseFigure id={id} className="-ml-3 w-32 shrink-0 self-center sm:w-48" />
               <div className="min-w-0 flex-1">
                 <h2 className="text-[1.3rem] leading-snug font-semibold">{copy.name}</h2>
                 <p className="text-ink-2">{copy.subtitle}</p>

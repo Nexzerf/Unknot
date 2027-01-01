@@ -25,9 +25,14 @@ export class CueGate {
     const elapsed = now - this.lastAt;
     if (elapsed < VOICE_COOLDOWN_MS) return false;
     if (!urgent && cue === this.lastCue && elapsed < REPEAT_COOLDOWN_MS) return false;
+    this.record(cue, now);
+    return true;
+  }
+
+  /** Notes a cue that is spoken regardless, so routine cues keep their distance from it. */
+  record(cue: string, now: number): void {
     this.lastAt = now;
     this.lastCue = cue;
-    return true;
   }
 }
 
@@ -76,6 +81,11 @@ export class AudioCoach {
     this.tone({ frequency: 1567.98, at: 0.09, attack: 0.1, duration: 0.8, gain: 0.012 });
   }
 
+  /** One of the last seconds of a hold, for users who cannot see the screen while stretching. */
+  playTick(): void {
+    this.tone({ frequency: 659.25, at: 0, attack: 0.01, duration: 0.22, gain: 0.05 });
+  }
+
   /** Form slipped: a muted wooden tap. Informative, never alarming. */
   playWarning(): void {
     this.tone({ frequency: 220, at: 0, attack: 0.002, duration: 0.14, gain: 0.16, type: "triangle" });
@@ -95,10 +105,18 @@ export class AudioCoach {
     );
   }
 
-  /** Speaks a cue unless muted or still cooling down. Returns whether it was spoken. */
-  say(cue: CueCode, { urgent = false }: { urgent?: boolean } = {}): boolean {
+  /**
+   * Speaks a cue unless muted or still cooling down. Returns whether it was spoken.
+   * Milestones (a hold starting, a finished repetition) skip the cooldown: if one went missing,
+   * the user would lose count.
+   */
+  say(
+    cue: CueCode,
+    { urgent = false, milestone = false }: { urgent?: boolean; milestone?: boolean } = {},
+  ): boolean {
     if (this.muted || typeof window === "undefined") return false;
-    if (!this.gate.allow(cue, performance.now(), urgent)) return false;
+    if (milestone) this.gate.record(cue, performance.now());
+    else if (!this.gate.allow(cue, performance.now(), urgent)) return false;
     if (this.clips.has(cue)) this.playClip(cue);
     else this.speak(CUES[cue]);
     return true;
