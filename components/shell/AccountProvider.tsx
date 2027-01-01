@@ -78,7 +78,8 @@ export function AccountProvider({ children }: { children: ReactNode }) {
     if (!available) return;
     let active = true;
     let unsubscribe = () => undefined as void;
-    void loadClient().then((client) => {
+    const connect = async () => {
+      const client = await loadClient();
       if (!client || !active) return;
       const { data } = client.auth.onAuthStateChange((_event, session) => {
         // Only local state here: awaiting Supabase calls inside this callback deadlocks the client.
@@ -87,6 +88,10 @@ export function AccountProvider({ children }: { children: ReactNode }) {
         setResolved(true);
       });
       unsubscribe = () => data.subscription.unsubscribe();
+    };
+    connect().catch(() => {
+      // Offline on first load: local history must still open.
+      if (active) setResolved(true);
     });
     return () => {
       active = false;
