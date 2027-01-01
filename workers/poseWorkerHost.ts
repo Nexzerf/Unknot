@@ -28,6 +28,7 @@ export function hostPoseWorker(minTickMs: number): void {
         runtime = await PoseRuntime.create({
           model: data.model,
           delegate: data.delegate,
+          withFace: data.withFace,
           onProgress: (fraction) => send({ type: "progress", fraction }),
         });
         send({ type: "ready", delegate: runtime.delegate });
@@ -47,7 +48,7 @@ export function hostPoseWorker(minTickMs: number): void {
     }
 
     try {
-      const detection = runtime?.detect(data.bitmap, data.timestamp) ?? {
+      const detection = runtime?.detect(data.bitmap, data.timestamp, data.lookAtFace) ?? {
         frame: null,
         inferenceMs: 0,
         brightness: null,

@@ -8,9 +8,15 @@ const { version: mediapipeVersion } = JSON.parse(
   readFileSync(join(process.cwd(), "node_modules/@mediapipe/tasks-vision/package.json"), "utf8"),
 ) as { version: string };
 
-const localModels = ["heavy", "full", "lite"].filter((model) =>
-  existsSync(join(process.cwd(), `public/models/pose_landmarker_${model}.task`)),
-);
+const modelFiles = {
+  heavy: "pose_landmarker_heavy.task",
+  full: "pose_landmarker_full.task",
+  lite: "pose_landmarker_lite.task",
+  face: "face_landmarker.task",
+};
+const localModels = Object.entries(modelFiles)
+  .filter(([, file]) => existsSync(join(process.cwd(), "public/models", file)))
+  .map(([model]) => model);
 
 /** The app may only talk to itself, the model hosts and the configured Supabase project. */
 function supabaseOrigins(): string[] {

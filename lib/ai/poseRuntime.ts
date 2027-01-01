@@ -1,6 +1,7 @@
-import type { PoseLandmarker } from "@mediapipe/tasks-vision";
-import type { Landmark, PoseFrame } from "./landmarks";
-import { WASM_BASE_URLS, modelUrls, type PoseModel } from "./modelSources";
+import type { FaceLandmarker, PoseLandmarker } from "@mediapipe/tasks-vision";
+import { directionFromMatrix } from "./faceDirection";
+import { LM, type FaceDirection, type Landmark, type PoseFrame } from "./landmarks";
+import { WASM_BASE_URLS, modelUrls, type AiModel, type PoseModel } from "./modelSources";
 
 export interface PoseDetection {
   frame: PoseFrame | null;
@@ -13,7 +14,14 @@ export interface RuntimeOptions {
   model: PoseModel;
   /** GPU uses WebGL; CPU uses WebAssembly SIMD. GPU falls back to CPU automatically. */
   delegate: "GPU" | "CPU";
+  /** Also load the face model, for exercises that steer the head. */
+  withFace?: boolean;
   onProgress?: (fraction: number) => void;
+}
+
+interface FaceSighting {
+  direction: FaceDirection;
+  nose: { x: number; y: number };
 }
 
 export type FrameSource = ImageBitmap | HTMLVideoElement;
@@ -21,6 +29,8 @@ export type FrameSource = ImageBitmap | HTMLVideoElement;
 const MODEL_CACHE = "unknot-pose-models-v1";
 const MIN_MODEL_BYTES = 1_000_000;
 const BRIGHTNESS_INTERVAL_MS = 1000;
+/** Tip of the nose in the face mesh. */
+const FACE_NOSE_TIP = 1;
 const BRIGHTNESS_SIZE = { width: 32, height: 18 };
 
 async function openModelCache(): Promise<Cache | null> {
@@ -58,7 +68,7 @@ async function readWithProgress(
 
 /** Loads a model once and keeps it on the device, so later sessions start without a download. */
 async function loadModel(
-  model: PoseModel,
+  model: AiModel,
   onProgress?: (fraction: number) => void,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const cache = await openModelCache();
@@ -140,14 +150,22 @@ export class PoseRuntime {
 
   private constructor(
     private readonly landmarker: PoseLandmarker,
+    private readonly faceLandmarker: FaceLandmarker | null,
     readonly delegate: "GPU" | "CPU",
   ) {}
 
-  static async create({ model, delegate, onProgress }: RuntimeOptions): Promise<PoseRuntime> {
-    const [{ PoseLandmarker }, fileset, modelBytes] = await Promise.all([
+  static async create({
+    model,
+    delegate,
+    withFace = false,
+    onProgress,
+  }: RuntimeOptions): Promise<PoseRuntime> {
+    const [{ PoseLandmarker, FaceLandmarker }, fileset, modelBytes, faceBytes] = await Promise.all([
       import("@mediapipe/tasks-vision"),
       resolveWasmFileset(),
       loadModel(model, onProgress),
+      // Without the face model the pose alone still judges the head, just less precisely.
+      withFace ? loadModel("face").catch(() => null) : null,
     ]);
     const build = (target: "GPU" | "CPU") =>
       PoseLandmarker.createFromOptions(fileset, {
@@ -159,17 +177,33 @@ export class PoseRuntime {
         minPosePresenceConfidence: 0.5,
         minTrackingConfidence: 0.5,
       });
+    const buildFace = async (): Promise<FaceLandmarker | null> => {
+      if (!faceBytes) return null;
+      try {
+        return await FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetBuffer: faceBytes, delegate: "CPU" },
+          runningMode: "VIDEO",
+          numFaces: 1,
+          outputFacialTransformationMatrixes: true,
+        });
+      } catch {
+        return null;
+      }
+    };
     if (delegate === "GPU") {
       try {
-        return new PoseRuntime(await build("GPU"), "GPU");
+        const landmarker = await build("GPU");
+        return new PoseRuntime(landmarker, await buildFace(), "GPU");
       } catch {
         // No usable WebGL2: continue on WebAssembly.
       }
     }
-    return new PoseRuntime(await build("CPU"), "CPU");
+    const landmarker = await build("CPU");
+    return new PoseRuntime(landmarker, await buildFace(), "CPU");
   }
 
-  detect(source: FrameSource, timestamp: number): PoseDetection {
+  /** @param lookAtFace also measure the direction of the face, when its model is loaded */
+  detect(source: FrameSource, timestamp: number, lookAtFace = false): PoseDetection {
     const width = "videoWidth" in source ? source.videoWidth : source.width;
     const height = "videoHeight" in source ? source.videoHeight : source.height;
     if (width === 0 || height === 0) return { frame: null, inferenceMs: 0, brightness: null };
@@ -185,13 +219,18 @@ export class PoseRuntime {
       points.map(({ x, y, z, visibility }) => ({ x, y, z, visibility }));
     const landmarks = result.landmarks[0];
     const world = result.worldLandmarks[0];
+    const face = landmarks && lookAtFace ? this.detectFace(source, time) : null;
+    const points = landmarks ? copy(landmarks) : [];
+    // On a lowered head the pose model puts the nose near the eyes; the face model does not.
+    if (face) points[LM.NOSE] = { ...points[LM.NOSE], ...face.nose, visibility: 1 };
     return {
       frame: landmarks
         ? {
-            landmarks: copy(landmarks),
+            landmarks: points,
             world: world ? copy(world) : null,
             aspect: width / height,
             timestamp: time,
+            face: face?.direction ?? null,
           }
         : null,
       inferenceMs,
@@ -201,6 +240,19 @@ export class PoseRuntime {
 
   close(): void {
     this.landmarker.close();
+    this.faceLandmarker?.close();
+  }
+
+  private detectFace(source: FrameSource, time: number): FaceSighting | null {
+    try {
+      const result = this.faceLandmarker?.detectForVideo(source, time);
+      const matrix = result?.facialTransformationMatrixes[0];
+      const nose = result?.faceLandmarks[0]?.[FACE_NOSE_TIP];
+      const direction = matrix ? directionFromMatrix(matrix.data) : null;
+      return direction && nose ? { direction, nose: { x: nose.x, y: nose.y } } : null;
+    } catch {
+      return null;
+    }
   }
 
   private sampleBrightness(source: FrameSource, timestamp: number): number | null {

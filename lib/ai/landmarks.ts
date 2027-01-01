@@ -37,4 +37,17 @@ export interface PoseFrame {
   aspect: number;
   /** Milliseconds on a monotonic clock. */
   timestamp: number;
+  /**
+   * Where the face points. Null: a face seen earlier is out of sight. Absent: not looked for, or
+   * never found, so nothing may depend on it.
+   */
+  face?: FaceDirection | null;
+}
+
+/** Degrees. Positive yaw = toward the user's left, positive pitch = down. */
+export interface FaceDirection {
+  yaw: number;
+  pitch: number;
+  /** The face is out of sight and this is its last known direction. */
+  held?: boolean;
 }
